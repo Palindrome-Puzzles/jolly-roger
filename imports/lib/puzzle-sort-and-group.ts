@@ -2,6 +2,18 @@ import { indexedById } from "./listUtils";
 import type { PuzzleType } from "./models/Puzzles";
 import type { TagType } from "./models/Tags";
 import { computeSolvedness } from "./solvedness";
+import {
+  canonicalTagName,
+  GROUP_TAG_PREFIX,
+  isGroupTag,
+  isMetametaTag,
+  isMetaTag,
+  META_FOR_TAG_PREFIX,
+  TAG_SYNONYMS,
+  type TagSynonymRule,
+  tagKind,
+  tagPrefixValue,
+} from "./tagNames";
 
 interface PuzzleGroup {
   sharedTag?: TagType;
@@ -19,33 +31,42 @@ interface InternalPuzzleGroup {
   interestingness: number;
 }
 
+// Puzzles that can only be worked on in person, which sink to the bottom of
+// their group for people hunting remotely (by canonical name, so
+// loc:campus counts too).
+const ONSITE_ONLY_TAGS = new Set(["where:campus", "where:mit"]);
+
 function puzzleInterestingness(
   puzzle: PuzzleType,
   indexedTags: Map<string, TagType>,
   group: string | undefined,
-  isOffsite?: boolean,
+  isOffsite: boolean,
+  synonyms: readonly TagSynonymRule[] = TAG_SYNONYMS,
 ): number {
   // If the shared tag for this group is group:<something>, then group will equal '<something>', and
   // we wish to sort a puzzle named 'meta-for:<something>' at the top.
   let desiredTagName: string | undefined;
   if (group) {
-    desiredTagName = `meta-for:${group}`;
+    desiredTagName = `${META_FOR_TAG_PREFIX}${group}`;
   }
   let isAdministrivia = false;
   let isGroup = false;
   let minScore = 0;
 
+  // Puzzles nobody should be looking at right now sink below the rest of the
+  // group, unless something below promotes them (metas still float).
   puzzle.tags.forEach((tagId) => {
     const tag = indexedTags.get(tagId);
-    if (tag) {
-      if (
-        isOffsite &&
-        (tag.name === "where:campus" || tag.name === "where:mit")
-      ) {
-        minScore = Math.max(2, minScore);
-      } else if (tag.name === "priority:low") {
-        minScore = Math.max(1, minScore);
-      }
+    if (!tag) {
+      return;
+    }
+    if (
+      isOffsite &&
+      ONSITE_ONLY_TAGS.has(canonicalTagName(tag.name, synonyms))
+    ) {
+      minScore = Math.max(2, minScore);
+    } else if (tag.name === "priority:low") {
+      minScore = Math.max(1, minScore);
     }
   });
 
@@ -58,24 +79,21 @@ function puzzleInterestingness(
       // loads, so just pretend that tag doesn't exist if the join from id -> Tag object here
       // comes back undefined.
 
-      if (tag.name.lastIndexOf("group:", 0) === 0) {
+      if (isGroupTag(tag.name, synonyms)) {
         isGroup = true;
       }
 
-      if (tag.name === "administrivia") {
+      if (tagKind(tag.name, synonyms) === "administrivia") {
         // First comes any administrivia
         minScore = Math.min(-4, minScore);
         isAdministrivia = true;
       } else if (desiredTagName && tag.name === desiredTagName) {
         // Matching meta gets sorted top.
         minScore = Math.min(-3, minScore);
-      } else if (tag.name === "is:metameta") {
+      } else if (isMetametaTag(tag.name, synonyms)) {
         // Metameta sorts above meta.
         minScore = Math.min(-2, minScore);
-      } else if (
-        tag.name === "is:meta" ||
-        tag.name.lastIndexOf("meta-for:", 0) === 0
-      ) {
+      } else if (isMetaTag(tag.name, synonyms)) {
         // Meta sorts above non-meta.
         minScore = Math.min(-1, minScore);
       }
@@ -93,6 +111,7 @@ function interestingnessOfGroup(
   puzzles: PuzzleType[],
   sharedTag: TagType | undefined,
   indexedTags: Map<string, TagType>,
+  synonyms: readonly TagSynonymRule[],
 ) {
   // Rough idea: sort, from top to bottom:
   // -3 administrivia always floats to the top
@@ -108,14 +127,14 @@ function interestingnessOfGroup(
   // Guarantees that if ia === ib, then sharedTag exists.
   if (!sharedTag) return 1;
 
-  if (sharedTag.name === "administrivia") {
+  if (tagKind(sharedTag.name, synonyms) === "administrivia") {
     return -3;
   }
 
   // Look for a puzzle with meta-for:(this group's shared tag)
   let metaForTag: string | undefined;
-  if (sharedTag && sharedTag.name.lastIndexOf("group:", 0) === 0) {
-    metaForTag = `meta-for:${sharedTag.name.slice("group:".length)}`;
+  if (isGroupTag(sharedTag.name, synonyms)) {
+    metaForTag = `${META_FOR_TAG_PREFIX}${tagPrefixValue(sharedTag.name, synonyms)}`;
   }
 
   let hasSolvedMetaForSharedGroup = false;
@@ -141,11 +160,7 @@ function interestingnessOfGroup(
           } else {
             hasUnsolvedMetaForSharedGroup = true;
           }
-        } else if (
-          (tag.name === "is:meta" ||
-            tag.name.lastIndexOf("meta-for:", 0) === 0) &&
-          solvedness === "unsolved"
-        ) {
+        } else if (isMetaTag(tag.name, synonyms) && solvedness === "unsolved") {
           hasUnsolvedOtherMeta = true;
         }
       }
@@ -221,48 +236,10 @@ function dedupedGroup(g: InternalPuzzleGroup): PuzzleGroup {
   };
 }
 
-function filteredPuzzleGroup(
-  group: PuzzleGroup,
-  retainedPuzzleIds: Set<string>,
-): PuzzleGroup | undefined {
-  const retainedSubgroups = group.subgroups
-    .map((subgroup) => {
-      return filteredPuzzleGroup(subgroup, retainedPuzzleIds);
-    })
-    .filter((x) => x !== undefined);
-
-  const retainedPuzzles = group.puzzles.filter((puzzle) => {
-    return retainedPuzzleIds.has(puzzle._id);
-  });
-
-  // If there are no remaining child puzzles nor any nonempty subgroups, then
-  // this group is empty, and we should drop it.
-  if (retainedPuzzles.length === 0 && retainedSubgroups.length === 0) {
-    return undefined;
-  }
-
-  // Otherwise, propagate what's left.
-  return {
-    sharedTag: group.sharedTag,
-    puzzles: retainedPuzzles,
-    subgroups: retainedSubgroups,
-  };
-}
-
-function filteredPuzzleGroups(
-  groups: PuzzleGroup[],
-  retainedPuzzleIds: Set<string>,
-): PuzzleGroup[] {
-  return groups
-    .map((group) => {
-      return filteredPuzzleGroup(group, retainedPuzzleIds);
-    })
-    .filter((x) => x !== undefined);
-}
-
 function puzzleGroupsByRelevance(
   allPuzzles: PuzzleType[],
   allTags: TagType[],
+  synonyms: readonly TagSynonymRule[] = TAG_SYNONYMS,
 ): PuzzleGroup[] {
   // Maps tag id to list of puzzles holding that tag.
   const groupsMap: Map<string, PuzzleType[]> = new Map();
@@ -279,8 +256,8 @@ function puzzleGroupsByRelevance(
       // and that tag here will be undefined.  Handle this case gracefully.
       if (
         tag?.name &&
-        (tag.name === "administrivia" ||
-          tag.name.lastIndexOf("group:", 0) === 0)
+        (tagKind(tag.name, synonyms) === "administrivia" ||
+          isGroupTag(tag.name, synonyms))
       ) {
         grouped = true;
         if (!groupsMap.has(tag._id)) {
@@ -305,6 +282,7 @@ function puzzleGroupsByRelevance(
       puzzles,
       sharedTag,
       tagsByIndex,
+      synonyms,
     );
     return {
       sharedTag,
@@ -390,6 +368,7 @@ function puzzleGroupsByRelevance(
       ungroupedPuzzles,
       undefined,
       tagsByIndex,
+      synonyms,
     );
     groups.push({
       puzzles: ungroupedPuzzles,
@@ -412,16 +391,29 @@ function sortPuzzlesByRelevanceWithinPuzzleGroup(
   puzzles: PuzzleType[],
   sharedTag: TagType | undefined,
   indexedTags: Map<string, TagType>,
-  isOffsite?: boolean,
+  isOffsite: boolean,
+  synonyms: readonly TagSynonymRule[] = TAG_SYNONYMS,
 ) {
-  let group: string | undefined;
-  if (sharedTag && sharedTag.name.lastIndexOf("group:", 0) === 0) {
-    group = sharedTag.name.slice("group:".length);
+  let group: string;
+  if (sharedTag && isGroupTag(sharedTag.name, synonyms)) {
+    group = sharedTag.name.slice(GROUP_TAG_PREFIX.length);
   }
   const sortedPuzzles = puzzles.slice(0);
   sortedPuzzles.sort((a, b) => {
-    const ia = puzzleInterestingness(a, indexedTags, group, isOffsite ?? false);
-    const ib = puzzleInterestingness(b, indexedTags, group, isOffsite ?? false);
+    const ia = puzzleInterestingness(
+      a,
+      indexedTags,
+      group,
+      isOffsite,
+      synonyms,
+    );
+    const ib = puzzleInterestingness(
+      b,
+      indexedTags,
+      group,
+      isOffsite,
+      synonyms,
+    );
     if (ia !== ib) {
       return ia - ib;
     } else {
@@ -434,8 +426,7 @@ function sortPuzzlesByRelevanceWithinPuzzleGroup(
 
 export {
   type PuzzleGroup,
-  puzzleInterestingness,
   puzzleGroupsByRelevance,
-  filteredPuzzleGroups,
+  puzzleInterestingness,
   sortPuzzlesByRelevanceWithinPuzzleGroup,
 };

@@ -18,10 +18,10 @@ enum SubmitState {
 
 // This form is used strictly for the creation of the first user, who is made an admin.
 const FirstUserForm = () => {
-  const [email, setEmail] = useState<string>("");
-  const [password, setPassword] = useState<string>("");
-  const [submitState, setSubmitState] = useState<SubmitState>(SubmitState.IDLE);
-  const [submitError, setSubmitError] = useState<string>("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [submitState, setSubmitState] = useState(SubmitState.IDLE);
+  const [submitError, setSubmitError] = useState("");
 
   const onEmailChange: NonNullable<FormControlProps["onChange"]> = useCallback(
     (e) => {
@@ -38,7 +38,7 @@ const FirstUserForm = () => {
   }, []);
 
   const onSubmit = useCallback(
-    (e: React.FormEvent<any>) => {
+    (e: React.SubmitEvent<HTMLFormElement>) => {
       e.preventDefault();
 
       const trimmedEmail = email.trim();
@@ -108,12 +108,7 @@ const FirstUserForm = () => {
           onChange={onPasswordChange}
         />
       </FormGroup>
-      <Button
-        variant="primary"
-        type="submit"
-        disabled={shouldDisableForm}
-        onSubmit={onSubmit}
-      >
+      <Button variant="primary" type="submit" disabled={shouldDisableForm}>
         Create first user
       </Button>
     </form>

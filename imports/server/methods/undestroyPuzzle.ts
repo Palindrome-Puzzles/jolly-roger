@@ -7,19 +7,14 @@ import MeteorUsers from "../../lib/models/MeteorUsers";
 import Puzzles from "../../lib/models/Puzzles";
 import { userMayWritePuzzlesForHunt } from "../../lib/permission_stubs";
 import undestroyPuzzle from "../../methods/undestroyPuzzle";
+import assertNotWhiteboardPuzzle from "../assertNotWhiteboardPuzzle";
 import { makeReadWrite } from "../gdrive";
 import defineMethod from "./defineMethod";
 
 defineMethod(undestroyPuzzle, {
-  validate(arg) {
-    check(arg, {
-      puzzleId: String,
-    });
-    return arg;
-  },
-
   async run({ puzzleId }) {
     check(this.userId, String);
+    await assertNotWhiteboardPuzzle(puzzleId);
 
     const puzzle = await Puzzles.findOneDeletedAsync(puzzleId);
     if (!puzzle) {
@@ -45,6 +40,7 @@ defineMethod(undestroyPuzzle, {
         replacedBy: 1,
       },
     });
+    await Documents.undestroyAsync({ puzzle: puzzleId, provider: "board" });
 
     if (await Flags.activeAsync("disable.google")) {
       return;
@@ -54,7 +50,10 @@ defineMethod(undestroyPuzzle, {
       return;
     }
 
-    const document = await Documents.findOneAsync({ puzzle: puzzleId });
+    const document = await Documents.findOneAsync({
+      puzzle: puzzleId,
+      provider: "google",
+    });
 
     if (document) {
       await makeReadWrite(document.value.id);

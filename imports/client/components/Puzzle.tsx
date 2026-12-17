@@ -16,6 +16,8 @@ import React, {
   type ComponentPropsWithRef,
   type FC,
   useCallback,
+  useContext,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -23,61 +25,77 @@ import React, {
 import Badge from "react-bootstrap/Badge";
 import Button from "react-bootstrap/Button";
 import ButtonGroup from "react-bootstrap/ButtonGroup";
-import Overlay from "react-bootstrap/Overlay";
 import OverlayTrigger from "react-bootstrap/OverlayTrigger";
-import Popover from "react-bootstrap/Popover";
 import Tooltip from "react-bootstrap/Tooltip";
-import { Link } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
 import styled, { css, useTheme } from "styled-components";
-import { difference, indexedById } from "../../lib/listUtils";
+import { indexedById } from "../../lib/listUtils";
 import Hunts from "../../lib/models/Hunts";
-import MeteorUsers from "../../lib/models/MeteorUsers";
-import PuzzleFeedbacks from "../../lib/models/PuzzleFeedbacks";
 import type { PuzzleType } from "../../lib/models/Puzzles";
 import type { TagType } from "../../lib/models/Tags";
+import { puzzleStatusFromTags } from "../../lib/puzzleTagStatus";
+import type { PuzzleViewers } from "../../lib/puzzleViewers";
 import type { Solvedness } from "../../lib/solvedness";
 import { computeSolvedness } from "../../lib/solvedness";
+import {
+  isGroupTag,
+  META_FOR_TAG_PREFIX,
+  tagPrefixValue,
+} from "../../lib/tagNames";
 import updatePuzzle from "../../methods/updatePuzzle";
 import { useOperatorActionsHiddenForHunt } from "../hooks/persisted-state";
-import useSubscribeDisplayNames from "../hooks/useSubscribeDisplayNames";
-import indexedDisplayNames from "../indexedDisplayNames";
-import type { Theme } from "../theme";
+import usePuzzleInterest from "../hooks/usePuzzleInterest";
+import usePuzzleViewerUsers from "../hooks/usePuzzleViewerUsers";
+import useTagSynonyms from "../hooks/useTagSynonyms";
 import AvatarStack from "./AvatarStack";
 import BookmarkButton from "./BookmarkButton";
+import ShowOnBoardLink, {
+  HuntHasWhiteboardContext,
+} from "./board/ShowOnBoardLink";
 import PuzzleActivity from "./PuzzleActivity";
 import PuzzleAnswer from "./PuzzleAnswer";
 import PuzzleDeleteModal from "./PuzzleDeleteModal";
-import PuzzleFeedbackForm from "./PuzzleFeedbackForm";
+import PuzzleInterestPopover from "./PuzzleInterestPopover";
 import type { PuzzleModalFormSubmitPayload } from "./PuzzleModalForm";
 import PuzzleModalForm from "./PuzzleModalForm";
 import PuzzleUnlockModal from "./PuzzleUnlockModal";
 import { mediaBreakpointDown } from "./styling/responsive";
 import TagList from "./TagList";
 
-const NO_SUBSCRIBERS = {
-  rtcViewers: [] as string[],
-  activeViewers: [] as string[],
-  passiveViewers: [] as string[],
-};
+// Shown while the row is hovered or has focus, and always on touch screens,
+// which can't hover.
+const RowBoardLink = styled(ShowOnBoardLink)`
+  margin-left: 0.5rem;
+  opacity: 0;
+
+  &:focus-visible {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    opacity: 1;
+  }
+`;
 
 const PuzzleDiv = styled.div<{
   $solvedness: Solvedness;
   $locked?: boolean;
-  theme: Theme;
 }>`
   background-color: ${({ $solvedness, theme }) => {
     return theme.colors.solvedness[$solvedness];
   }};
-  background-image: ${({ $locked }) =>
-    $locked
-      ? `repeating-linear-gradient(
-          -45deg,
-          transparent,
-          transparent 8px,
-          rgb(128 128 128 / 10%) 8px,
-          rgb(128 128 128 / 10%) 16px
-        )`
-      : "none"};
+  ${({ $locked, theme }) =>
+    $locked &&
+    css`
+      background-image: repeating-linear-gradient(
+        -45deg,
+        transparent,
+        transparent 8px,
+        ${theme.colors.lockedPuzzleStripe} 8px,
+        ${theme.colors.lockedPuzzleStripe} 16px
+      );
+    `}
   display: flex;
   flex-direction: row;
   align-items: first baseline;
@@ -91,19 +109,17 @@ const PuzzleDiv = styled.div<{
     filter: ${({ theme }) =>
       theme.basicMode === "dark" ? "brightness(1.2)" : "brightness(0.95)"};
   }
+
+  &:hover ${RowBoardLink}, &:focus-within ${RowBoardLink} {
+    opacity: 1;
+  }
+
   ${mediaBreakpointDown(
     "xs",
     css`
       flex-wrap: wrap;
     `,
   )}
-`;
-
-const PuzzleNote = styled.span`
-  align-items: center;
-  justify-content: center;
-  text-align: right;
-  margin: 0 0 0 0.5rem;
 `;
 
 const PuzzleColumn = styled.div`
@@ -122,9 +138,20 @@ const StyledButton: FC<ComponentPropsWithRef<typeof Button>> = styled(Button)`
   /* Precedence boost needed to override bootstrap default button padding */
   && {
     /* Resize button to fit in one line-height */
-    display: flex;
+    display: block;
+    height: 24px;
+    width: 24px;
+    padding: 0;
+  }
+`;
+
+// Like StyledButton, but allowed to grow for the interest count badge.
+const InterestButton: FC<ComponentPropsWithRef<typeof Button>> = styled(Button)`
+  && {
+    display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 4px;
     height: 24px;
     min-width: 24px;
     padding: 0 4px;
@@ -137,6 +164,10 @@ const PuzzleTitleColumn = styled(PuzzleColumn)`
   order: -1;
 `;
 
+const PuzzleNoteIcon = styled.span`
+  margin-left: 0.5rem;
+`;
+
 const PuzzleActivityColumn = styled(PuzzleColumn)`
   width: 11rem;
   text-align: right;
@@ -144,6 +175,32 @@ const PuzzleActivityColumn = styled(PuzzleColumn)`
     "xs",
     css`
       /* Push to take whole row in narrow views */
+      flex: 0 0 100%;
+    `,
+  )}
+`;
+
+// Stands in for the viewers column while the puzzle is locked (or for the
+// activity column when viewers are hidden), at the same size, so the columns
+// after it line up with the unlocked rows'.
+const LockedSummaryColumn = styled(PuzzleColumn)<{ $viewersShown: boolean }>`
+  ${({ $viewersShown }) =>
+    $viewersShown
+      ? css`
+          flex: 3;
+        `
+      : css`
+          width: 11rem;
+        `}
+  font-style: italic;
+  font-size: 0.9rem;
+  color: ${({ theme }) => theme.colors.secondary};
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  ${mediaBreakpointDown(
+    "xs",
+    css`
       flex: 0 0 100%;
     `,
   )}
@@ -184,12 +241,25 @@ const TagListColumn = styled(TagList)`
   )}
 `;
 
+// Priority and stuck status, shown as icons instead of tag chips.
+const PuzzleStatusColumn = styled(PuzzleColumn)`
+  flex: 1;
+  ${mediaBreakpointDown(
+    "xs",
+    css`
+      flex: 0 0 100%;
+    `,
+  )}
+`;
+
+const PriorityHighIcon = styled(FontAwesomeIcon)`
+  color: ${({ theme }) => theme.colors.priorityHighIcon};
+`;
+
+// Meta/metameta status, shown as a badge instead of tag chips.
 const PuzzleMetaColumn = styled(PuzzleColumn)`
-  padding: 0 2px;
-  display: inline-block;
   flex: 1.5;
   font-size: 1.1rem;
-  margin: -2px -4px -2px 0;
   ${mediaBreakpointDown(
     "xs",
     css`
@@ -198,34 +268,16 @@ const PuzzleMetaColumn = styled(PuzzleColumn)`
   )}
 `;
 
-const PuzzlePriorityColumn = styled(PuzzleColumn)`
-  padding: 0 2px;
-  display: inline-block;
-  flex: 1;
-  margin: -2px -4px -2px 0;
-  ${mediaBreakpointDown(
-    "xs",
-    css`
-      flex: 0 0 100%;
-    `,
-  )}
+const MetaBadge = styled(Badge)`
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25em;
 `;
 
-const LockedSummaryColumn = styled(PuzzleColumn)`
-  flex: 5;
-  font-style: italic;
-  font-size: 0.9rem;
-  color: ${({ theme }) => theme.colors.text.muted};
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-`;
-
-const SolversColumn = styled(PuzzleColumn)`
-  padding: 0 2px;
-  display: inline-block;
+// Who is on the call and who is looking at the puzzle
+const ViewersColumn = styled(PuzzleColumn)`
   flex: 3;
-  margin: -2px -4px -2px 0;
+  cursor: default;
   ${mediaBreakpointDown(
     "xs",
     css`
@@ -234,7 +286,7 @@ const SolversColumn = styled(PuzzleColumn)`
   )}
 `;
 
-const SolverRow = styled.div`
+const ViewerRow = styled.div`
   display: flex;
   flex-direction: row;
   align-items: center;
@@ -242,52 +294,78 @@ const SolverRow = styled.div`
   line-height: normal;
 `;
 
+const ViewerTooltipLine = styled.div<{ $passive?: boolean }>`
+  text-align: left;
+  ${({ $passive }) =>
+    $passive &&
+    css`
+      font-style: italic;
+      opacity: 0.8;
+    `}
+`;
+
+const NOTE_PREVIEW_LENGTH = 250;
+const truncateNote = (text: string) =>
+  text.length <= NOTE_PREVIEW_LENGTH
+    ? text
+    : `${text.slice(0, NOTE_PREVIEW_LENGTH)}…`;
+
 const Puzzle = React.memo(
   ({
     puzzle,
     bookmarked,
     allTags,
     canUpdate,
-    showSolvers,
     suppressTags,
-    segmentAnswers,
-    subscribers,
+    showViewers = false,
+    viewers,
   }: {
     puzzle: PuzzleType;
     bookmarked: boolean;
     // All tags associated with the hunt.
     allTags: TagType[];
     canUpdate: boolean;
-    showSolvers: "hide" | "viewers" | "active";
     suppressTags?: string[];
-    segmentAnswers?: boolean;
-    subscribers: Record<string, string[]> | null;
+    // Whether to show who is on the puzzle, and who that is
+    showViewers?: boolean;
+    viewers?: PuzzleViewers;
   }) => {
-    const puzzleId = puzzle._id;
-    const huntId = puzzle.hunt;
-    const hunt = Hunts.findOne(huntId);
-
-    useSubscribeDisplayNames(huntId);
-
-    indexedDisplayNames();
     const [operatorActionsHidden] = useOperatorActionsHiddenForHunt(
       puzzle.hunt,
     );
-
-    const { rtcViewers, activeViewers, passiveViewers } =
-      subscribers ?? NO_SUBSCRIBERS;
-
     const showEdit = canUpdate && !operatorActionsHidden;
+    const huntHasWhiteboard = useContext(HuntHasWhiteboardContext);
 
     // Generating the edit modals for all puzzles is expensive, so we do it
     // lazily. The first time the modal button is clicked, we change this state
     // variable, which causes us to mount a new modal, which is set to open on
     // mount. Subsequent times, we just open the existing modal.
-    const [showEditModal, setShowEditModal] = useState<boolean>(false);
-    const editModalRef = useRef<React.ElementRef<typeof PuzzleModalForm>>(null);
-    const [renderDeleteModal, setRenderDeleteModal] = useState<boolean>(false);
+    const [showEditModal, setShowEditModal] = useState(false);
+    const editModalRef =
+      useRef<React.ComponentRef<typeof PuzzleModalForm>>(null);
+    const [renderDeleteModal, setRenderDeleteModal] = useState(false);
     const deleteModalRef =
-      useRef<React.ElementRef<typeof PuzzleDeleteModal>>(null);
+      useRef<React.ComponentRef<typeof PuzzleDeleteModal>>(null);
+
+    // A locked puzzle only renders as such while its hunt allows them, so
+    // turning the hunt setting off turns these back into ordinary rows.
+    const allowUnlockablePuzzles = useTracker(
+      () => Hunts.findOne(puzzle.hunt)?.allowUnlockablePuzzles ?? false,
+      [puzzle.hunt],
+    );
+    const renderAsLocked = (puzzle.locked ?? false) && allowUnlockablePuzzles;
+    const {
+      interests,
+      myInterest,
+      interestScore,
+      showInterestPopover,
+      interestButtonRef,
+      toggleInterestPopover,
+      hideInterestPopover,
+      renderUnlockModal,
+      unlockModalRef,
+      showUnlockModal,
+    } = usePuzzleInterest(puzzle._id, renderAsLocked);
 
     const onEdit = useCallback(
       (
@@ -295,9 +373,9 @@ const Puzzle = React.memo(
         callback: (error?: Error) => void,
       ) => {
         const { huntId: _huntId, docType: _docType, ...rest } = state;
-        updatePuzzle.call({ puzzleId, ...rest }, callback);
+        updatePuzzle.call({ puzzleId: puzzle._id, ...rest }, callback);
       },
-      [puzzleId],
+      [puzzle._id],
     );
 
     const onShowEditModal = useCallback(() => {
@@ -314,38 +392,10 @@ const Puzzle = React.memo(
         setRenderDeleteModal(true);
       }
     }, [renderDeleteModal]);
-    const [showUnlockModal, setShowUnlockModal] = useState<boolean>(false);
-    const [showInterestPopover, setShowInterestPopover] =
-      useState<boolean>(false);
-    const interestButtonRef = useRef<HTMLButtonElement>(null);
-
-    const feedbacks = useTracker(
-      () => PuzzleFeedbacks.find({ puzzle: puzzleId }).fetch(),
-      [puzzleId],
-    );
-
-    const myFeedback = useTracker(
-      () =>
-        PuzzleFeedbacks.findOne({
-          puzzle: puzzleId,
-          createdBy: Meteor.userId()!,
-        }),
-      [puzzleId],
-    );
-
-    const onShowUnlockModal = useCallback(() => {
-      setShowUnlockModal(true);
-    }, []);
-
-    const toggleInterestPopover = useCallback(() => {
-      setShowInterestPopover((v) => !v);
-    }, []);
-
-    const totalScore = useMemo(() => {
-      return feedbacks.reduce((acc, f) => acc + f.score, 0);
-    }, [feedbacks]);
 
     const theme = useTheme();
+
+    const { t } = useTranslation();
 
     const editButtons = useMemo(() => {
       if (showEdit) {
@@ -354,7 +404,7 @@ const Puzzle = React.memo(
             <StyledButton
               onClick={onShowEditModal}
               variant={theme.basicMode}
-              title="Edit puzzle..."
+              title={`${t("puzzle.edit.editPuzzle", "Edit puzzle")}...`}
             >
               <FontAwesomeIcon icon={faEdit} />
             </StyledButton>
@@ -362,7 +412,7 @@ const Puzzle = React.memo(
               <StyledButton
                 onClick={onShowDeleteModal}
                 variant={theme.basicMode}
-                title="Delete puzzle..."
+                title={`${t("puzzle.delete.deletePuzzle", "Delete puzzle")}...`}
               >
                 <FontAwesomeIcon icon={faMinus} />
               </StyledButton>
@@ -377,97 +427,118 @@ const Puzzle = React.memo(
       onShowEditModal,
       onShowDeleteModal,
       theme.basicMode,
+      t,
     ]);
+
+    // A sticky-note icon previews the notes posted from the puzzle's sheet.
+    const noteLines = useMemo(() => {
+      const note = puzzle.noteContent;
+      if (!note) {
+        return [];
+      }
+      const lines = [];
+      if (note.flavor) {
+        lines.push(
+          <div key="flavor">
+            <strong>{t("puzzle.notePreview.flavor", "Flavor")}:</strong>{" "}
+            <em>{truncateNote(note.flavor)}</em>
+          </div>,
+        );
+      }
+      if (note.summary) {
+        lines.push(
+          <div key="summary">
+            <strong>{t("puzzle.notePreview.summary", "Summary")}:</strong>{" "}
+            {truncateNote(note.summary)}
+          </div>,
+        );
+      }
+      if (note.theories) {
+        lines.push(
+          <div key="theories">
+            <strong>{t("puzzle.notePreview.theories", "Theories")}:</strong>{" "}
+            <em>{truncateNote(note.theories)}</em>
+          </div>,
+        );
+      }
+      return lines;
+    }, [puzzle.noteContent, t]);
 
     // id, title, answer, tags
     const linkTarget = `/hunts/${puzzle.hunt}/puzzles/${puzzle._id}`;
+    const tagSynonyms = useTagSynonyms();
     const tagIndex = indexedById(allTags);
-
-    const isMetameta = puzzle.tags.some(
-      (tagId) => tagIndex.get(tagId)?.name === "is:metameta",
+    const tagNames = new Set(
+      puzzle.tags.map((tagId) => tagIndex.get(tagId)?.name),
     );
-    const isMeta =
-      !isMetameta &&
-      puzzle.tags.some(
-        (tagId) =>
-          tagIndex.get(tagId)?.name === "is:meta" ||
-          tagIndex.get(tagId)?.name.startsWith("meta-for:"),
+
+    // Some tags are shown as icons in their own columns rather than as chips.
+    const status = puzzleStatusFromTags(tagNames, tagSynonyms);
+
+    // Inside a group:X section the meta-for:X chip only repeats the heading.
+    const suppressedTagIds = new Set(suppressTags);
+    const suppressedMetaForNames = new Set(
+      [...suppressedTagIds]
+        .map((tagId) => tagIndex.get(tagId)?.name)
+        .filter(
+          (name): name is string =>
+            name !== undefined && isGroupTag(name, tagSynonyms),
+        )
+        .map(
+          (name) =>
+            `${META_FOR_TAG_PREFIX}${tagPrefixValue(name, tagSynonyms)}`,
+        ),
+    );
+
+    const ownTags = puzzle.tags
+      .map((tagId) => tagIndex.get(tagId))
+      .filter<TagType>((t): t is TagType => t !== undefined)
+      .filter(
+        (tag) =>
+          !suppressedTagIds.has(tag._id) &&
+          !status.shownAsStatus.has(tag.name) &&
+          !suppressedMetaForNames.has(tag.name),
       );
-    const isHighPriority = puzzle.tags.some(
-      (tagId) => tagIndex.get(tagId)?.name === "priority:high",
-    );
-    const isLowPriority = puzzle.tags.some(
-      (tagId) => tagIndex.get(tagId)?.name === "priority:low",
-    );
-    const isStuck = puzzle.tags.some(
-      (tagId) =>
-        tagIndex.get(tagId)?.name === "stuck" ||
-        tagIndex.get(tagId)?.name === "is:stuck",
-    );
-    const statusEmoji = useTracker(() => {
-      if (isHighPriority) {
-        return <FontAwesomeIcon icon={faAngleDoubleUp} color="red" />;
-      } else if (isLowPriority) {
-        return <FontAwesomeIcon icon={faAngleDown} />;
-      } else {
-        return null;
-      }
-    }, [isHighPriority, isLowPriority]);
 
-    const statusTooltipText = useTracker(() => {
-      if (isHighPriority) {
-        return "High priority";
-      } else if (isLowPriority) {
-        return "Low priority";
-      } else {
-        return null;
-      }
-    }, [isHighPriority, isLowPriority]);
+    const tooltipId = useId();
 
-    const statusTooltip = statusEmoji ? (
-      <Tooltip id={`puzzle-status-tooltip-${puzzleId}`}>
-        <span>{statusTooltipText}</span>
+    // Display names and avatars come from the list page's subscriptions
+    const { callers: callerUsers, viewers: viewerUsers } = usePuzzleViewerUsers(
+      showViewers ? viewers : undefined,
+    );
+    const activeViewers = viewerUsers.filter((u) => !u.isPassive);
+    const passiveViewers = viewerUsers.filter((u) => u.isPassive);
+    const viewersTooltip = (
+      <Tooltip id={`${tooltipId}-viewers`}>
+        {callerUsers.length > 0 && (
+          <ViewerTooltipLine>
+            <FontAwesomeIcon icon={faPhone} />{" "}
+            {callerUsers.map((u) => u.displayName).join(", ")}
+          </ViewerTooltipLine>
+        )}
+        {activeViewers.length > 0 && (
+          <ViewerTooltipLine>
+            <FontAwesomeIcon icon={faEye} />{" "}
+            {activeViewers.map((u) => u.displayName).join(", ")}
+          </ViewerTooltipLine>
+        )}
+        {passiveViewers.length > 0 && (
+          <ViewerTooltipLine $passive>
+            {passiveViewers.map((u) => u.displayName).join(", ")}
+          </ViewerTooltipLine>
+        )}
       </Tooltip>
-    ) : null;
-
-    // Now that we're putting those tags elsewhere, we're going to suppress them as well
-    // but only the ones that are displayed
-    const emojifiedTags: string[] = [];
-    if (isMetameta) {
-      emojifiedTags.push("is:metameta");
-    } else if (isMeta) {
-      emojifiedTags.push("is:meta");
-    }
-
-    if (isHighPriority) {
-      emojifiedTags.push("priority:high");
-    } else if (isLowPriority) {
-      emojifiedTags.push("priority:low");
-    }
-    if (isStuck) {
-      emojifiedTags.push("is:stuck", "stuck");
-    }
-    const extraSuppress = allTags
-      .filter((t) => emojifiedTags.includes(t.name))
-      .map((t) => t._id);
-
-    const suppressedMetaTagNames = suppressTags
-      ?.map((t) => tagIndex.get(t)?.name.replace(/^group:/, "meta-for:"))
-      .filter((t) => t?.startsWith("meta-for:"));
-
-    const suppressedMetaTags = allTags
-      .filter((t) => suppressedMetaTagNames?.includes(t.name))
-      .map((t) => t._id);
-
-    const shownTags = difference(
-      puzzle.tags,
-      suppressTags?.concat(extraSuppress).concat(suppressedMetaTags) ?? [],
     );
-    const ownTags = shownTags
-      .map((tagId) => {
-        return tagIndex.get(tagId);
-      })
-      .filter<TagType>((t): t is TagType => t !== undefined);
+
+    let statusIcon;
+    let statusText;
+    if (status.priority === "high") {
+      statusIcon = <PriorityHighIcon icon={faAngleDoubleUp} />;
+      statusText = t("puzzleList.highPriority", "High priority");
+    } else if (status.priority === "low") {
+      statusIcon = <FontAwesomeIcon icon={faAngleDown} />;
+      statusText = t("puzzleList.lowPriority", "Low priority");
+    }
 
     const solvedness = computeSolvedness(puzzle);
     const answers = puzzle.answers.map((answer, i) => {
@@ -475,154 +546,12 @@ const Puzzle = React.memo(
         <PuzzleAnswer
           key={`${i}-${answer}`}
           answer={answer}
-          respace={segmentAnswers}
-          breakable={!segmentAnswers}
-          indented={!segmentAnswers}
+          breakable
+          indented
         />
       );
     });
 
-    const noteTooltip = useMemo(() => {
-      if (!puzzle.noteContent) {
-        return null;
-      }
-      const note = puzzle.noteContent;
-
-      const truncate = (text: string, length: number) => {
-        if (text.length <= length) return text;
-        return `${text.substring(0, length)}…`;
-      };
-
-      const noteTT = [];
-      if (note.flavor) {
-        noteTT.push(
-          <div key="flavor">
-            <strong>Flavor: </strong> <em>{truncate(note.flavor, 250)}</em>
-          </div>,
-        );
-      }
-      if (note.summary) {
-        noteTT.push(
-          <div key="summary">
-            <strong>Summary:</strong> {truncate(note.summary, 250)}
-          </div>,
-        );
-      }
-      if (note.theories) {
-        noteTT.push(
-          <div key="theories">
-            <strong>Theories: </strong> <em>{truncate(note.theories, 250)}</em>
-          </div>,
-        );
-      }
-
-      if (noteTT.length === 0) {
-        return null;
-      }
-
-      const noteTooltip = (props: ComponentPropsWithRef<typeof Tooltip>) => (
-        <Tooltip
-          id={`puzzle-pin-message-${puzzleId}`}
-          {...props}
-          style={{
-            maxHeight: "9.55rem",
-            borderRadius: "5px",
-            pointerEvents: "none",
-            ...props.style,
-          }}
-        >
-          {noteTT}
-        </Tooltip>
-      );
-
-      return noteTooltip;
-    }, [puzzleId, puzzle.noteContent]);
-
-    const puzzleIsMeta = useTracker(() => {
-      if (isMetameta) {
-        return (
-          <Badge pill bg="warning" text="dark">
-            <FontAwesomeIcon icon={faStar} />
-            Metameta
-          </Badge>
-        );
-      } else if (isMeta) {
-        return (
-          <Badge pill bg="warning" text="dark">
-            <FontAwesomeIcon icon={faStar} />
-            Meta
-          </Badge>
-        );
-      } else {
-        return null;
-      }
-    }, [isMeta, isMetameta]);
-
-    const rtcUsers = useTracker(
-      () =>
-        rtcViewers
-          .map((id) => MeteorUsers.findOne(id))
-          .filter((u): u is Meteor.User => !!u),
-      [rtcViewers],
-    );
-    const activeUsers = useTracker(
-      () =>
-        activeViewers
-          .map((id) => MeteorUsers.findOne(id))
-          .filter((u): u is Meteor.User => !!u),
-      [activeViewers],
-    );
-    const passiveUsers = useTracker(
-      () =>
-        passiveViewers
-          .map((id) => MeteorUsers.findOne(id))
-          .filter((u): u is Meteor.User => !!u),
-      [passiveViewers],
-    );
-
-    const allViewerUsers = useMemo(
-      () => [
-        ...activeUsers.map((u) => ({ ...u, isPassive: false })),
-        ...passiveUsers.map((u) => ({ ...u, isPassive: true })),
-      ],
-      [activeUsers, passiveUsers],
-    );
-
-    const solversTooltip = useMemo(() => {
-      const showRtc = rtcUsers.length > 0;
-      const showActive = activeUsers.length > 0;
-      const showPassive = passiveUsers.length > 0;
-
-      if (!showRtc && !showActive && !showPassive) {
-        return <div />;
-      }
-
-      return (
-        <Tooltip id={`solvers-tooltip-${puzzleId}`}>
-          {showRtc && (
-            <div style={{ textAlign: "left" }}>
-              <FontAwesomeIcon icon={faPhone} fixedWidth />{" "}
-              {rtcUsers.map((u) => u.displayName).join(", ")}
-            </div>
-          )}
-          {showActive && (
-            <div style={{ textAlign: "left" }}>
-              <FontAwesomeIcon icon={faEye} fixedWidth />{" "}
-              {activeUsers.map((u) => u.displayName).join(", ")}
-            </div>
-          )}
-          {showPassive && (
-            <div
-              style={{ textAlign: "left", fontStyle: "italic", opacity: 0.8 }}
-            >
-              {passiveUsers.map((u) => u.displayName).join(", ")}
-            </div>
-          )}
-        </Tooltip>
-      );
-    }, [puzzleId, rtcUsers, activeUsers, passiveUsers]);
-    const renderAsLocked = puzzle.locked && hunt.allowUnlockablePuzzles;
-    console.log(puzzle.locked, hunt.allowPuzzleLocking);
     return (
       <PuzzleDiv $solvedness={solvedness} $locked={renderAsLocked}>
         {showEditModal ? (
@@ -643,62 +572,34 @@ const Puzzle = React.memo(
           <ButtonGroup size="sm">
             {renderAsLocked ? (
               <>
-                <StyledButton
-                  variant={myFeedback ? "info" : theme.basicMode}
+                <InterestButton
                   ref={interestButtonRef}
+                  variant={myInterest ? "info" : theme.basicMode}
                   onClick={toggleInterestPopover}
                   title={
-                    myFeedback ? "Update interest..." : "I'm interested..."
+                    myInterest
+                      ? `${t("puzzle.interest.update", "Update interest")}...`
+                      : `${t("puzzle.interest.register", "I'm interested")}...`
                   }
                 >
                   <FontAwesomeIcon
-                    icon={myFeedback ? faLightbulbSolid : faLightbulbRegular}
+                    icon={myInterest ? faLightbulbSolid : faLightbulbRegular}
                   />
-                  {totalScore > 0 && (
-                    <>
-                      {" "}
-                      <Badge bg="light" text="dark">
-                        {totalScore}
-                      </Badge>
-                    </>
+                  {interestScore > 0 && (
+                    <Badge bg="light" text="dark">
+                      {interestScore}
+                    </Badge>
                   )}
-                </StyledButton>
-                <Overlay
-                  show={showInterestPopover}
-                  target={interestButtonRef.current}
-                  placement="right"
-                  rootClose
-                  onHide={() => setShowInterestPopover(false)}
-                >
-                  <Popover id={`interest-popover-${puzzleId}`}>
-                    <Popover.Header as="h3">Express Interest</Popover.Header>
-                    <Popover.Body>
-                      <PuzzleFeedbackForm
-                        puzzleId={puzzleId}
-                        initialScore={myFeedback?.score}
-                        initialComment={myFeedback?.comment}
-                        canWithdraw={!!myFeedback}
-                        onSuccess={() => setShowInterestPopover(false)}
-                      />
-                    </Popover.Body>
-                  </Popover>
-                </Overlay>
+                </InterestButton>
                 {showEdit && (
                   <StyledButton
                     variant="danger"
-                    onClick={onShowUnlockModal}
-                    title="Unlock puzzle..."
+                    onClick={showUnlockModal}
+                    title={`${t("puzzle.unlock.title", "Unlock puzzle")}...`}
                   >
                     <FontAwesomeIcon icon={faUnlock} />
                   </StyledButton>
                 )}
-                <PuzzleUnlockModal
-                  show={showUnlockModal}
-                  onHide={() => setShowUnlockModal(false)}
-                  puzzle={puzzle}
-                  feedbacks={feedbacks}
-                  displayNames={indexedDisplayNames()}
-                />
               </>
             ) : (
               <BookmarkButton
@@ -710,68 +611,123 @@ const Puzzle = React.memo(
             )}
             {showEdit && editButtons}
           </ButtonGroup>
+          {renderAsLocked && (
+            <PuzzleInterestPopover
+              puzzleId={puzzle._id}
+              lockedSummary={puzzle.lockedSummary}
+              myInterest={myInterest}
+              target={interestButtonRef.current}
+              show={showInterestPopover}
+              placement="right"
+              onHide={hideInterestPopover}
+            />
+          )}
+          {renderAsLocked && renderUnlockModal && (
+            <PuzzleUnlockModal
+              ref={unlockModalRef}
+              puzzle={puzzle}
+              interests={interests}
+              showOnMount
+            />
+          )}
         </PuzzleControlButtonsColumn>
         <PuzzleTitleColumn>
           <Link to={linkTarget}>{puzzle.title}</Link>
-          {puzzle.noteContent && noteTooltip && (
-            <OverlayTrigger placement="top" overlay={noteTooltip}>
-              <PuzzleNote>
+          {huntHasWhiteboard && (
+            <RowBoardLink huntId={puzzle.hunt} puzzleId={puzzle._id} />
+          )}
+          {noteLines.length > 0 && (
+            <OverlayTrigger
+              placement="top"
+              overlay={<Tooltip id={`${tooltipId}-note`}>{noteLines}</Tooltip>}
+            >
+              <PuzzleNoteIcon>
                 <FontAwesomeIcon icon={faNoteSticky} />
-              </PuzzleNote>
+              </PuzzleNoteIcon>
             </OverlayTrigger>
           )}
         </PuzzleTitleColumn>
-        <PuzzlePriorityColumn>
-          {statusEmoji && statusTooltip ? (
-            <OverlayTrigger placement="top" overlay={statusTooltip}>
-              <span>{statusEmoji}</span>
-            </OverlayTrigger>
-          ) : null}
-          {isStuck ? (
+        <PuzzleStatusColumn>
+          {statusIcon && (
             <OverlayTrigger
               placement="top"
-              overlay={<Tooltip id={`stuck-tt-${puzzleId}`}>Stuck</Tooltip>}
+              overlay={
+                <Tooltip id={`${tooltipId}-priority`}>{statusText}</Tooltip>
+              }
+            >
+              <span>{statusIcon}</span>
+            </OverlayTrigger>
+          )}
+          {status.stuck && (
+            <OverlayTrigger
+              placement="top"
+              overlay={
+                <Tooltip id={`${tooltipId}-stuck`}>
+                  {t("puzzleList.stuck", "Stuck")}
+                </Tooltip>
+              }
             >
               <span>🤷</span>
             </OverlayTrigger>
-          ) : null}
-        </PuzzlePriorityColumn>
-        <PuzzleMetaColumn>{puzzleIsMeta}</PuzzleMetaColumn>
+          )}
+        </PuzzleStatusColumn>
+        <PuzzleMetaColumn>
+          {status.meta && (
+            <MetaBadge pill bg="warning" text="dark">
+              <FontAwesomeIcon icon={faStar} />
+              {status.meta === "metameta"
+                ? t("puzzleList.metameta", "Metameta")
+                : t("puzzleList.meta", "Meta")}
+            </MetaBadge>
+          )}
+        </PuzzleMetaColumn>
         {renderAsLocked ? (
-          <LockedSummaryColumn title={puzzle.lockedSummary}>
-            {puzzle.lockedSummary}
-          </LockedSummaryColumn>
+          <>
+            <LockedSummaryColumn
+              $viewersShown={showViewers}
+              title={puzzle.lockedSummary}
+            >
+              {puzzle.lockedSummary}
+            </LockedSummaryColumn>
+            {showViewers && <PuzzleActivityColumn />}
+          </>
         ) : (
           <>
-            <SolversColumn>
-              {showSolvers !== "hide" &&
-              solvedness === "unsolved" &&
-              !renderAsLocked ? (
-                <OverlayTrigger placement="left" overlay={solversTooltip}>
-                  <div style={{ cursor: "default" }}>
-                    {rtcUsers.length > 0 && (
-                      <SolverRow>
-                        <FontAwesomeIcon icon={faPhone} fixedWidth />
-                        <AvatarStack users={rtcUsers} tooltip={<div />} />
-                      </SolverRow>
-                    )}
-                    {allViewerUsers.length > 0 && (
-                      <SolverRow>
-                        <FontAwesomeIcon icon={faEye} fixedWidth />
-                        <AvatarStack users={allViewerUsers} tooltip={<div />} />
-                      </SolverRow>
-                    )}
-                  </div>
-                </OverlayTrigger>
-              ) : null}
-            </SolversColumn>
+            {showViewers && (
+              <ViewersColumn>
+                {solvedness === "unsolved" &&
+                  (callerUsers.length > 0 || viewerUsers.length > 0) && (
+                    <OverlayTrigger placement="left" overlay={viewersTooltip}>
+                      <div>
+                        {callerUsers.length > 0 && (
+                          <ViewerRow>
+                            <FontAwesomeIcon icon={faPhone} />
+                            <AvatarStack
+                              users={callerUsers}
+                              withTooltip={false}
+                            />
+                          </ViewerRow>
+                        )}
+                        {viewerUsers.length > 0 && (
+                          <ViewerRow>
+                            <FontAwesomeIcon icon={faEye} />
+                            <AvatarStack
+                              users={viewerUsers}
+                              withTooltip={false}
+                            />
+                          </ViewerRow>
+                        )}
+                      </div>
+                    </OverlayTrigger>
+                  )}
+              </ViewersColumn>
+            )}
             <PuzzleActivityColumn>
-              {solvedness === "unsolved" && !renderAsLocked && (
+              {solvedness === "unsolved" && (
                 <PuzzleActivity
                   huntId={puzzle.hunt}
                   puzzleId={puzzle._id}
                   unlockTime={puzzle.createdAt}
-                  subscribers={subscribers}
                 />
               )}
             </PuzzleActivityColumn>
@@ -784,8 +740,8 @@ const Puzzle = React.memo(
                 href={puzzle.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                title="Open the puzzle"
-                aria-label="Open the puzzle"
+                title={t("puzzleList.openPuzzle", "Open the puzzle")}
+                aria-label={t("puzzleList.openPuzzle", "Open the puzzle")}
               >
                 <FontAwesomeIcon icon={faPuzzlePiece} />
               </a>

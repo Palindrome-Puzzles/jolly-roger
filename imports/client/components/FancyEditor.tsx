@@ -5,7 +5,8 @@ import { faSpinner } from "@fortawesome/free-solid-svg-icons/faSpinner";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import type { Token, Tokens } from "marked";
 import { marked } from "marked";
-import React, {
+import type React from "react";
+import {
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -40,20 +41,27 @@ import {
 import styled, { css } from "styled-components";
 import { formatDiscordName } from "../../lib/discord";
 import { indexedById, sortedBy } from "../../lib/listUtils";
+import matchPuzzles from "../../lib/matchPuzzles";
 import type { PuzzleType } from "../../lib/models/Puzzles";
 import type { Solvedness } from "../../lib/solvedness";
-import type { Theme } from "../theme";
+import { computeSolvedness } from "../../lib/solvedness";
 import Avatar from "./Avatar";
 
 // This implements a markdown-inspired input editor with live formatting preview
-// and autocompleting @-mentions.
+// and autocompleting @-mentions and !-puzzle links.
 
 export const DEBUG_EDITOR = false;
 
 export type CustomText = { text: string };
 export type MessageElement = {
   type: "message";
-  children: (MentionElement | RoleMentionElement | ImageElement | CustomText)[];
+  children: (
+    | MentionElement
+    | RoleMentionElement
+    | ImageElement
+    | PuzzleElement
+    | CustomText
+  )[];
 };
 export type MentionElement = {
   type: "mention";
@@ -75,11 +83,17 @@ export type ImageElement = {
   status: ImageStatus;
   children: CustomText[];
 };
+export type PuzzleElement = {
+  type: "puzzle";
+  puzzleId: string; // puzzle._id of the linked puzzle
+  children: CustomText[];
+};
 export type CustomElement =
   | MessageElement
   | RoleMentionElement
   | MentionElement
-  | ImageElement;
+  | ImageElement
+  | PuzzleElement;
 declare module "slate" {
   interface CustomTypes {
     Editor: BaseEditor & ReactEditor & HistoryEditor;
@@ -95,7 +109,7 @@ interface ElementRendererProps<T> {
 }
 
 // For the inline editable renderer
-const StyledEditorCodeBlock = styled.code<{ theme: Theme }>`
+const StyledEditorCodeBlock = styled.code`
   display: inline-block;
   width: 100%;
   background-color: ${({ theme }) => theme.colors.fancyEditorBackground};
@@ -126,7 +140,6 @@ interface PuzzleRendererProps extends ElementRendererProps<PuzzleElement> {
 }
 
 export const MentionSpan = styled.span<{
-  theme: Theme;
   $isSelf: boolean;
 }>`
   padding: 2px 3px 3px;
@@ -140,14 +153,18 @@ export const MentionSpan = styled.span<{
   ${({ $isSelf }) =>
     $isSelf &&
     css`
-      background-color: ${({ theme }) => theme.colors.mentionSpanBackground};
-      color: ${({ theme }) => theme.colors.mentionSpanText};
+      background-color: ${({ theme }) => theme.colors.selfMentionSpanBackground};
+      color: ${({ theme }) => theme.colors.selfMentionSpanText};
     `}
   font-size: 0.8rem;
 `;
 
+const SelectedMentionSpan = styled(MentionSpan)`
+  box-shadow: 0 0 0 2px ${({ theme }) => theme.colors.selectedMentionSpanShadow};
+`;
+
+// A puzzle link, coloured like the puzzle list by how solved it is.
 export const PuzzleSpan = styled.span<{
-  theme: Theme;
   $solvedness: Solvedness;
 }>`
   padding: 2px 3px 3px;
@@ -156,15 +173,14 @@ export const PuzzleSpan = styled.span<{
   display: inline-block;
   overflow-wrap: break-word;
   border-radius: 4px;
-  color: ${({ theme }) => theme.colors.mentionSpanText};
-  background-color: ${({ $solvedness, theme }) => {
-    return theme.colors.solvedness[$solvedness];
-  }};
+  color: ${({ theme }) => theme.colors.puzzleSpanText};
+  background-color: ${({ $solvedness, theme }) =>
+    theme.colors.solvedness[$solvedness]};
   font-size: 0.8rem;
 `;
 
-const SelectedMentionSpan = styled(MentionSpan)<{ theme: Theme }>`
-  box-shadow: 0 0 0 2px ${({ theme }) => theme.colors.selectedMentionSpanShadow};
+const SelectedPuzzleSpan = styled(PuzzleSpan)`
+  box-shadow: 0 0 0 2px ${({ theme }) => theme.colors.selectedPuzzleSpanShadow};
 `;
 
 export const ImageSpan = styled.span<{
@@ -194,7 +210,6 @@ const EditableMentionRenderer = ({
       name = element.roleId;
       break;
     default:
-      // biome-ignore lint/nursery/noUnusedExpressions: exhaustive check
       element satisfies never;
   }
   const Elem = selected && focused ? SelectedMentionSpan : MentionSpan;
@@ -206,12 +221,37 @@ const EditableMentionRenderer = ({
   );
 };
 
+const EditablePuzzleRenderer = ({
+  attributes,
+  children,
+  element,
+  puzzles,
+}: PuzzleRendererProps) => {
+  const selected = useSelected();
+  const focused = useFocused();
+  const puzzle = puzzles.get(element.puzzleId);
+  const Elem = selected && focused ? SelectedPuzzleSpan : PuzzleSpan;
+
+  return (
+    <Elem
+      {...attributes}
+      contentEditable={false}
+      $solvedness={puzzle ? computeSolvedness(puzzle) : "unsolved"}
+    >
+      {children}
+      <FontAwesomeIcon icon={faPuzzlePiece} />{" "}
+      {puzzle?.title ?? element.puzzleId}
+    </Elem>
+  );
+};
+
 const Image = styled.img`
   max-height: 20px;
   vertical-align: top;
 `;
 const ChatImageRenderer = ({
   attributes,
+  children,
   element,
 }: ElementRendererProps<ImageElement>) => {
   const selected = useSelected();
@@ -219,32 +259,34 @@ const ChatImageRenderer = ({
 
   const Elem = selected && focused ? SelectedImageSpan : ImageSpan;
 
+  let content;
   switch (element.status) {
     case "loading":
-      return (
-        <Elem {...attributes} contentEditable={false}>
-          <FontAwesomeIcon icon={faSpinner} spin />
-        </Elem>
-      );
+      content = <FontAwesomeIcon icon={faSpinner} spin />;
+      break;
     case "error":
-      return (
-        <Elem {...attributes} contentEditable={false}>
-          <FontAwesomeIcon
-            icon={faFileCircleExclamation}
-            title="Image upload failed"
-            color="red"
-          />
-        </Elem>
+      content = (
+        <FontAwesomeIcon
+          icon={faFileCircleExclamation}
+          aria-label="Image upload failed"
+          color="red"
+        />
       );
+      break;
     case "success":
-      return (
-        <Elem {...attributes} contentEditable={false}>
-          <Image {...attributes} src={element.url} />
-        </Elem>
-      );
+      content = <Image src={element.url} />;
+      break;
     default:
       return null;
   }
+  // A void element still has to render its (empty) children, or newer Slate
+  // throws, as it does as soon as an image goes into a comment
+  return (
+    <Elem {...attributes} contentEditable={false}>
+      {content}
+      {children}
+    </Elem>
+  );
 };
 
 // Composed, layered reassignment is how Slate plugins are designed to work.
@@ -258,6 +300,7 @@ const withMentionsAndImages = (
       case "mention":
       case "role-mention":
       case "image":
+      case "puzzle":
         return true;
       default:
         return isInline(element);
@@ -268,6 +311,7 @@ const withMentionsAndImages = (
       case "mention":
       case "role-mention":
       case "image":
+      case "puzzle":
         return true;
       default:
         return isVoid(element);
@@ -277,6 +321,7 @@ const withMentionsAndImages = (
     switch (element.type) {
       case "mention":
       case "role-mention":
+      case "puzzle":
         return true;
       case "image":
         return false;
@@ -305,10 +350,8 @@ const withSingleMessage = (editor: Editor) => {
   const { normalizeNode } = editor;
   editor.normalizeNode = (entry: NodeEntry) => {
     const [node, _path] = entry;
-    if (Editor.isEditor(node)) {
-      if (node.children.length > 1) {
-        Transforms.mergeNodes(editor, { at: [1] });
-      }
+    if (Editor.isEditor(node) && node.children.length > 1) {
+      Transforms.mergeNodes(editor, { at: [1] });
     }
 
     normalizeNode(entry);
@@ -333,6 +376,16 @@ const insertRoleMention = (editor: Editor, roleId: AllRolesType) => {
     children: [{ text: "" }],
   };
   Transforms.insertNodes(editor, roleMention);
+  Transforms.move(editor);
+};
+
+const insertPuzzle = (editor: Editor, puzzleId: string) => {
+  const puzzle: PuzzleElement = {
+    type: "puzzle",
+    puzzleId,
+    children: [{ text: "" }],
+  };
+  Transforms.insertNodes(editor, puzzle);
   Transforms.move(editor);
 };
 
@@ -401,8 +454,20 @@ const MatchCandidate = ({
           <strong>@{mention.roleId}</strong>
         </MatchCandidateRow>
       );
+    case "puzzle":
+      return (
+        <MatchCandidateRow
+          key={mention.puzzle._id}
+          $selected={selected}
+          onClick={onClick}
+        >
+          <FontAwesomeIcon icon={faPuzzlePiece} />
+          <MatchCandidateDisplayName>
+            {mention.puzzle.title}
+          </MatchCandidateDisplayName>
+        </MatchCandidateRow>
+      );
     default:
-      // biome-ignore lint/nursery/noUnusedExpressions: exhaustive check
       mention satisfies never;
       return null;
   }
@@ -416,7 +481,25 @@ type MentionMatch =
   | {
       type: "role-mention";
       roleId: AllRolesType;
+    }
+  | {
+      type: "puzzle";
+      puzzle: PuzzleType;
     };
+
+const matchKey = (mention: MentionMatch) => {
+  switch (mention.type) {
+    case "mention":
+      return mention.user._id;
+    case "role-mention":
+      return mention.roleId;
+    case "puzzle":
+      return mention.puzzle._id;
+    default:
+      mention satisfies never;
+      return "";
+  }
+};
 
 type AugmentedUser = Meteor.User & {
   foundDisplayName: boolean;
@@ -515,7 +598,7 @@ const StyledMessage = styled.p`
   margin-bottom: 0;
 `;
 
-const AutocompleteContainer = styled.div<{ theme: Theme }>`
+const AutocompleteContainer = styled.div`
   position: absolute;
   z-index: 6;
   padding: 3px;
@@ -675,7 +758,7 @@ const decorate = ([node, path]: [SlateNode, Path]) => {
   );
 
   if (DEBUG_EDITOR) {
-    // biome-ignore lint/suspicious/noConsole: migration from eslint
+    // oxlint-disable-next-line no-console
     console.log("decorated", ranges);
   }
   return ranges;
@@ -687,11 +770,14 @@ const renderPlaceholder = ({
 }: RenderPlaceholderProps) => {
   // Override the `style` from `attributes` -- the value provided by default by
   // slate-react carries a top: 0 that causes the placeholder text to not sit
-  // on the baseline correctly.  9px appears to be about right.
+  // on the baseline correctly. The placeholder sits at the editable's padding
+  // edge, so it needs the editable's own top padding: 9px for chat's editor,
+  // and whatever --fancy-editor-placeholder-top says for one padded by its
+  // container instead.
   const { style: givenStyle, ...rest } = attributes;
   const style = {
     ...givenStyle,
-    top: "9px",
+    top: "var(--fancy-editor-placeholder-top, 9px)",
   };
   const attrs = {
     ...rest,
@@ -706,442 +792,444 @@ const Portal = ({ children }: { children: React.ReactNode }) => {
 
 export interface FancyEditorHandle {
   clearInput: () => void;
+  // With toEnd, the cursor goes to the end of what's there.
+  focus: (toEnd?: boolean) => void;
   insertImage: (url: string, id: string, status: ImageStatus) => void;
   replaceImage: (url: string, id: string, status: ImageStatus) => void;
-  focus: () => void;
 }
 
-const FancyEditor = React.forwardRef(
-  (
-    {
-      className,
-      initialContent,
-      placeholder,
-      users,
-      puzzles,
-      onContentChange,
-      onSubmit,
-      uploadImageFile,
-      disabled,
-      onPaste,
-    }: {
-      className?: string;
-      initialContent: Descendant[];
-      placeholder?: string;
-      users: Meteor.User[];
-      puzzles: PuzzleType[];
-      onContentChange: (content: Descendant[]) => void;
-      uploadImageFile: (file: File) => void;
-      onSubmit: () => boolean;
-      disabled?: boolean;
-      onPaste: React.ClipboardEventHandler<HTMLDivElement>;
-    },
-    forwardedRef: React.Ref<FancyEditorHandle>,
-  ) => {
-    const [editor] = useState(() => {
-      const upstreamEditor = withReact(withHistory(createEditor()));
-      return withSingleMessage(
-        withMentionsAndImages(upstreamEditor, uploadImageFile),
-      );
-    });
-
-    // The floating autocomplete box for @-mentions
-    const ref = useRef<HTMLDivElement>(null);
-    // The range in the document which an autocompletion overlay should be positioned relative to
-    const [completionAnchorRange, setCompletionAnchorRange] = useState<
-      Range | undefined
-    >(undefined);
-    // Offset into the list of potentially-matching usernames
-    const [completionCursorIndex, setCompletionCursorIndex] =
-      useState<number>(0);
-    // The current needle to search for in user display names, emails, etc.
-    const [completionSearchString, setCompletionSearchString] = useState("");
-    const [completionType, setCompletionType] = useState<
-      "user" | "puzzle" | null
-    >(null);
-
-    const usersById = useMemo(() => indexedById(users), [users]);
-    const puzzlesById = useMemo(() => indexedById(puzzles), [puzzles]);
-    const editableRef = useRef<React.ElementRef<typeof Editable>>(null);
-
-    const insertImage = useCallback(
-      (url: string, tempId: string, status: ImageStatus) => {
-        const image: ImageElement = {
-          type: "image",
-          url,
-          tempId,
-          status,
-          children: [{ text: "" }],
-        };
-        if (!editor.selection) {
-          Transforms.select(editor, Editor.end(editor, []));
-        }
-        Transforms.insertNodes(editor, image);
-
-        // find the image node we just inserted by matching tempId
-        const matches = Array.from(
-          Editor.nodes(editor, {
-            at: [],
-            match: (n) =>
-              "type" in n && n.type === "image" && n.tempId === tempId,
-          }),
-        );
-
-        const imageEntry = matches.length ? matches[0] : null;
-
-        if (imageEntry) {
-          const [, imagePath] = imageEntry;
-
-          // try to get a point *after* the image
-          const pointAfter = Editor.after(editor, imagePath);
-          if (pointAfter) {
-            // select that point (places caret after the image)
-            Transforms.select(editor, pointAfter);
-            ReactEditor.focus(editor);
-          }
-        }
-      },
-      [editor],
+const FancyEditor = ({
+  className,
+  initialContent,
+  placeholder,
+  users,
+  puzzles,
+  onContentChange,
+  onSubmit,
+  uploadImageFile,
+  disabled,
+  ref,
+}: {
+  className?: string;
+  initialContent: Descendant[];
+  placeholder?: string;
+  users: Meteor.User[];
+  // Puzzles offered by the !-completion, and used to title puzzle links
+  puzzles: PuzzleType[];
+  onContentChange: (content: Descendant[]) => void;
+  uploadImageFile: (file: File) => void;
+  onSubmit: () => boolean;
+  disabled?: boolean;
+  ref: React.Ref<FancyEditorHandle>;
+}) => {
+  const [editor] = useState(() => {
+    const upstreamEditor = withReact(withHistory(createEditor()));
+    return withSingleMessage(
+      withMentionsAndImages(upstreamEditor, uploadImageFile),
     );
+  });
 
-    const replaceImage = useCallback(
-      (url: string, tempId: string, status: ImageStatus) => {
-        for (const [node, path] of Node.nodes(editor)) {
-          if (
-            "type" in node &&
-            node.type === "image" &&
-            node.tempId === tempId
-          ) {
-            Transforms.setNodes(editor, { url, status }, { at: path });
-            return;
-          }
-        }
-      },
-      [editor],
-    );
+  // The floating autocomplete box for @-mentions
+  const autocompleteRef = useRef<HTMLDivElement>(null);
+  // The range in the document which an autocompletion overlay should be positioned relative to
+  const [completionAnchorRange, setCompletionAnchorRange] = useState<
+    Range | undefined
+  >(undefined);
+  // Offset into the list of potentially-matching usernames
+  const [completionCursorIndex, setCompletionCursorIndex] = useState(0);
+  // The current needle to search for in user display names, emails, etc.
+  const [completionSearchString, setCompletionSearchString] = useState("");
+  // Whether the completion was started with @ (users and roles) or ! (puzzles)
+  const [completionType, setCompletionType] = useState<"user" | "puzzle">(
+    "user",
+  );
 
-    const clearInput = useCallback(() => {
-      // Reset the document by removing all nodes under the root editor node.
-      const children = [...editor.children];
-      children.forEach((node) => {
-        editor.apply({ type: "remove_node", path: [0], node });
-      });
+  const usersById = useMemo(() => indexedById(users), [users]);
+  const puzzlesById = useMemo(() => indexedById(puzzles), [puzzles]);
 
-      // Insert an empty paragraph.
-      editor.apply({
-        type: "insert_node",
-        path: [0],
-        node: { type: "message", children: [{ text: "" }] },
-      });
-
-      // Make the selection be empty
-      Transforms.select(editor, {
-        anchor: { path: [0, 0], offset: 0 },
-        focus: { path: [0, 0], offset: 0 },
-      });
-
-      // editor.splitBlock();
-      editor.history = {
-        redos: [],
-        undos: [],
+  const insertImage = useCallback(
+    (url: string, tempId: string, status: ImageStatus) => {
+      const image: ImageElement = {
+        type: "image",
+        url,
+        tempId,
+        status,
+        children: [{ text: "" }],
       };
-    }, [editor]);
-    useImperativeHandle(forwardedRef, () => ({
-      clearInput,
-      insertImage,
-      replaceImage,
-      focus: () => ReactEditor.focus(editor),
-    }));
+      if (!editor.selection) {
+        Transforms.select(editor, Editor.end(editor, []));
+      }
+      Transforms.insertNodes(editor, image);
 
-    const renderElement = useCallback(
-      (props: RenderElementProps) => {
-        switch (props.element.type) {
-          // Add case for 'puzzle'
-          case "puzzle":
-            return (
-              <EditablePuzzleRenderer
-                puzzles={puzzlesById}
-                {...(props as ElementRendererProps<PuzzleElement>)}
-              />
-            );
-          case "mention":
-          case "role-mention":
-            return (
-              <EditableMentionRenderer
-                users={usersById}
-                {...(props as ElementRendererProps<
-                  MentionElement | RoleMentionElement
-                >)}
-              />
-            );
-          case "image":
-            return (
-              <ChatImageRenderer
-                {...(props as ElementRendererProps<ImageElement>)}
-              />
-            );
-          case "message":
-          default:
-            return (
-              <StyledMessage {...props.attributes}>
-                {props.children}
-              </StyledMessage>
-            );
-        }
-      },
-      [puzzlesById, usersById],
-    );
+      // find the image node we just inserted by matching tempId
+      const matches = Array.from(
+        Editor.nodes(editor, {
+          at: [],
+          match: (n) =>
+            "type" in n && n.type === "image" && n.tempId === tempId,
+        }),
+      );
 
-    const onChange = useCallback(
-      (value: Descendant[]) => {
-        const { selection } = editor;
-        if (selection && Range.isCollapsed(selection)) {
-          const [start] = Range.edges(selection);
-          const wordBefore = Editor.before(editor, start, { unit: "word" });
-          const before = wordBefore && Editor.before(editor, wordBefore);
-          const beforeRange = before && Editor.range(editor, before, start);
-          const beforeText = beforeRange && Editor.string(editor, beforeRange);
-          const beforeMatch = beforeText?.match(/^([@!])(\w+)$/);
-          const after = Editor.after(editor, start);
-          const afterRange = Editor.range(editor, start, after);
-          const afterText = Editor.string(editor, afterRange);
-          const afterMatch = afterText.match(/^(\s|$)/);
+      const imageEntry = matches.length > 0 ? matches[0] : null;
 
-          if (beforeMatch && afterMatch) {
-            const triggerChar = beforeMatch[1]; // '@' or '!'
-            const search = beforeMatch[2] ?? ""; // The text after the trigger
+      if (imageEntry) {
+        const [, imagePath] = imageEntry;
 
-            // Set completion type based on trigger character
-            setCompletionType(triggerChar === "@" ? "user" : "puzzle");
-            setCompletionAnchorRange(beforeRange);
-            setCompletionSearchString(search);
-            setCompletionCursorIndex(0);
-          } else {
-            setCompletionAnchorRange(undefined);
-            setCompletionType(null);
-          }
-        }
-
-        const isAstChange = editor.operations.some(
-          (op) => op.type !== "set_selection",
-        );
-        if (isAstChange) {
-          onContentChange(value);
-        }
-      },
-      [editor, onContentChange],
-    );
-
-    const matchingMentions: MentionMatch[] = useMemo(
-      () => matchMentions(users, completionSearchString),
-      [users, completionSearchString],
-    );
-
-    const onKeyDown: React.KeyboardEventHandler<HTMLDivElement> = useCallback(
-      (event) => {
-        if (completionAnchorRange && matchingMentions.length > 0) {
-          switch (event.key) {
-            case "ArrowDown": {
-              event.preventDefault();
-              const nextIndex =
-                completionCursorIndex >= matchingMentions.length - 1
-                  ? 0
-                  : completionCursorIndex + 1;
-              setCompletionCursorIndex(nextIndex);
-              return;
-            }
-            case "ArrowUp": {
-              event.preventDefault();
-              const prevIndex =
-                completionCursorIndex === 0
-                  ? matchingMentions.length - 1
-                  : completionCursorIndex - 1;
-              setCompletionCursorIndex(prevIndex);
-              return;
-            }
-            case "Tab":
-            case "Enter": {
-              event.preventDefault();
-              Transforms.select(editor, completionAnchorRange);
-              const mention = matchingMentions[completionCursorIndex]!;
-              switch (mention.type) {
-                case "mention": {
-                  insertMention(editor, mention.user._id);
-                  break;
-                }
-                case "role-mention": {
-                  insertRoleMention(editor, mention.roleId);
-                  break;
-                }
-                default:
-                  // biome-ignore lint/nursery/noUnusedExpressions: exhaustive check
-                  mention satisfies never;
-              }
-              setCompletionAnchorRange(undefined);
-              setCompletionType(null);
-              return;
-            }
-            case "Escape": {
-              event.preventDefault();
-              setCompletionAnchorRange(undefined);
-              setCompletionType(null);
-              return;
-            }
-            default:
-              break;
-          }
-        }
-
-        if (event.key === "Enter") {
-          if (event.shiftKey) {
-            event.preventDefault();
-            editor.insertText("\n");
-          } else {
-            event.preventDefault();
-            if (onSubmit()) {
-              clearInput();
-            }
-          }
-        }
-      },
-      [
-        completionAnchorRange,
-        matchingMentions,
-        completionCursorIndex,
-        editor,
-        onSubmit,
-        clearInput,
-      ],
-    );
-
-    useEffect(() => {
-      if (completionAnchorRange && matchingMentions.length > 0) {
-        const el = ref.current;
-        const domRange = ReactEditor.toDOMRange(editor, completionAnchorRange);
-        const rect = domRange.getBoundingClientRect();
-        if (el) {
-          const elRect = el.getBoundingClientRect();
-          // We wish to place the list of completions immediately above the area
-          // from which the completion was initiated.
-          //                  _______________________
-          //                 | completion candidate 1| \
-          //                 | completion candidate 2|  |-- elRect.height
-          // +---------------|_______________________| /
-          // | input box here @search        |
-          // +-------------------------------+
-          // rect.top and rect.left are the top-left of the @
-          // We're using absolute positioning, so we need to add in the viewport
-          // offset (window.scrollX and window.scrollY).  Then, we need to subtract
-          // out the height of the completion box, so that we're not on top of the
-          // @-mention, but just above it.
-
-          // On mobile, our completion candidates may get stuffed against the
-          // right border of the viewport.  Allow it to start farther left if
-          // we're up against the edge of the viewport.
-          const idealLeft = rect.left + window.scrollX;
-          let left = idealLeft;
-          if (idealLeft + elRect.width > window.innerWidth) {
-            left = window.innerWidth - elRect.width;
-          }
-          // But if the completion is too wide, make sure we keep it at least on screen.
-          if (left < 0) left = 0;
-
-          const top = rect.top + window.scrollY - elRect.height;
-
-          el.style.top = `${top}px`;
-          el.style.left = `${left}px`;
+        // try to get a point *after* the image
+        const pointAfter = Editor.after(editor, imagePath);
+        if (pointAfter) {
+          // select that point (places caret after the image)
+          Transforms.select(editor, pointAfter);
+          ReactEditor.focus(editor);
         }
       }
-    }, [matchingMentions.length, editor, completionAnchorRange]);
+    },
+    [editor],
+  );
 
-    const onMentionSelected = useCallback(
-      (m: MentionMatch) => {
-        Transforms.select(editor, completionAnchorRange!);
-        switch (m.type) {
-          case "mention":
-            insertMention(editor, m.user._id);
-            break;
-          case "role-mention":
-            insertRoleMention(editor, m.roleId);
-            break;
-          default:
-            // biome-ignore lint/nursery/noUnusedExpressions: exhaustive check
-            m satisfies never;
+  const replaceImage = useCallback(
+    (url: string, tempId: string, status: ImageStatus) => {
+      for (const [node, path] of Node.nodes(editor)) {
+        if ("type" in node && node.type === "image" && node.tempId === tempId) {
+          Transforms.setNodes(editor, { url, status }, { at: path });
+          return;
         }
-        setCompletionAnchorRange(undefined);
-        ReactEditor.focus(editor);
-      },
-      [editor, completionAnchorRange],
-    );
+      }
+    },
+    [editor],
+  );
 
-    const onPuzzleSelected = useCallback(
-      (p: PuzzleType) => {
-        Transforms.select(editor, completionAnchorRange!);
-        insertPuzzle(editor, p._id);
-        setCompletionAnchorRange(undefined);
-        setCompletionType(null); // Clear completion type
-        ReactEditor.focus(editor);
-      },
-      [editor, completionAnchorRange],
-    );
+  const clearInput = useCallback(() => {
+    // Reset the document by removing all nodes under the root editor node.
+    const children = [...editor.children];
+    children.forEach((node) => {
+      editor.apply({ type: "remove_node", path: [0], node });
+    });
 
-    const debugPane = DEBUG_EDITOR ? (
-      <div style={{ position: "fixed", bottom: "0", right: "0" }}>
-        <div style={{ width: "800px", overflowX: "auto", overflowY: "auto" }}>
-          <pre>{JSON.stringify(editor.children, null, 2)}</pre>
-        </div>
-        <div>{`completionAnchorRange: ${JSON.stringify(
-          completionAnchorRange,
-        )}`}</div>
-        <div>{`completionSearchString: ${completionSearchString}`}</div>
-        <div>{`completionCursorIndex: ${completionCursorIndex}`}</div>
+    // Insert an empty paragraph.
+    editor.apply({
+      type: "insert_node",
+      path: [0],
+      node: { type: "message", children: [{ text: "" }] },
+    });
+
+    // Make the selection be empty
+    Transforms.select(editor, {
+      anchor: { path: [0, 0], offset: 0 },
+      focus: { path: [0, 0], offset: 0 },
+    });
+
+    // editor.splitBlock();
+    editor.history = {
+      redos: [],
+      undos: [],
+    };
+  }, [editor]);
+  const focus = useCallback(
+    (toEnd?: boolean) => {
+      ReactEditor.focus(editor);
+      if (toEnd) {
+        Transforms.select(editor, Editor.end(editor, []));
+      }
+    },
+    [editor],
+  );
+  useImperativeHandle(ref, () => ({
+    clearInput,
+    focus,
+    insertImage,
+    replaceImage,
+  }));
+
+  const renderElement = useCallback(
+    (props: RenderElementProps) => {
+      switch (props.element.type) {
+        case "mention":
+        case "role-mention":
+          return (
+            <EditableMentionRenderer
+              users={usersById}
+              {...(props as ElementRendererProps<
+                MentionElement | RoleMentionElement
+              >)}
+            />
+          );
+        case "image":
+          return (
+            <ChatImageRenderer
+              {...(props as ElementRendererProps<ImageElement>)}
+            />
+          );
+        case "puzzle":
+          return (
+            <EditablePuzzleRenderer
+              puzzles={puzzlesById}
+              {...(props as ElementRendererProps<PuzzleElement>)}
+            />
+          );
+        case "message":
+          return (
+            <StyledMessage {...props.attributes}>
+              {props.children}
+            </StyledMessage>
+          );
+        default:
+          props.element satisfies never;
+          return (
+            <StyledMessage {...props.attributes}>
+              {props.children}
+            </StyledMessage>
+          );
+      }
+    },
+    [usersById, puzzlesById],
+  );
+
+  const onChange = useCallback(
+    (value: Descendant[]) => {
+      const { selection } = editor;
+      if (selection && Range.isCollapsed(selection)) {
+        // Look backwards.  Does the word the cursor is in start with an `@`
+        // (a user or role) or a `!` (a puzzle)?
+        const [start] = Range.edges(selection);
+        const wordBefore = Editor.before(editor, start, { unit: "word" });
+        const before = wordBefore && Editor.before(editor, wordBefore);
+        const beforeRange = before && Editor.range(editor, before, start);
+        const beforeText = beforeRange && Editor.string(editor, beforeRange);
+        const beforeMatch = beforeText?.match(/^([@!])(\w+)$/);
+        // Look forwards from the cursor to the end of the word.
+        // Is the cursor at the end of the word?
+        const after = Editor.after(editor, start);
+        const afterRange = Editor.range(editor, start, after);
+        const afterText = Editor.string(editor, afterRange);
+        const afterMatch = afterText.match(/^(\s|$)/);
+
+        if (beforeMatch && afterMatch) {
+          // Do completion. Anchor the popup to the start of the trigger.
+          // The user's search string to attempt to match on is the string that
+          // follows between the trigger and the cursor.
+          // Start by highlighting the top entry in the autocomplete list.
+          setCompletionType(beforeMatch[1] === "@" ? "user" : "puzzle");
+          setCompletionAnchorRange(beforeRange);
+          setCompletionSearchString(beforeMatch[2]!);
+          setCompletionCursorIndex(0);
+        } else {
+          setCompletionAnchorRange(undefined);
+        }
+      }
+
+      const isAstChange = editor.operations.some(
+        (op) => op.type !== "set_selection",
+      );
+      if (isAstChange) {
+        onContentChange(value);
+      }
+    },
+    [editor, onContentChange],
+  );
+
+  const matchingMentions: MentionMatch[] = useMemo(
+    () =>
+      completionType === "puzzle"
+        ? matchPuzzles(puzzles, completionSearchString).map((puzzle) => ({
+            type: "puzzle" as const,
+            puzzle,
+          }))
+        : matchMentions(users, completionSearchString),
+    [completionType, users, puzzles, completionSearchString],
+  );
+
+  const onKeyDown: React.KeyboardEventHandler<HTMLDivElement> = useCallback(
+    (event) => {
+      if (completionAnchorRange && matchingMentions.length > 0) {
+        switch (event.key) {
+          case "ArrowDown": {
+            event.preventDefault();
+            const nextIndex =
+              completionCursorIndex >= matchingMentions.length - 1
+                ? 0
+                : completionCursorIndex + 1;
+            setCompletionCursorIndex(nextIndex);
+            return;
+          }
+          case "ArrowUp": {
+            event.preventDefault();
+            const prevIndex =
+              completionCursorIndex === 0
+                ? matchingMentions.length - 1
+                : completionCursorIndex - 1;
+            setCompletionCursorIndex(prevIndex);
+            return;
+          }
+          case "Tab":
+          case "Enter": {
+            event.preventDefault();
+            Transforms.select(editor, completionAnchorRange);
+            const mention = matchingMentions[completionCursorIndex]!;
+            switch (mention.type) {
+              case "mention": {
+                insertMention(editor, mention.user._id);
+                break;
+              }
+              case "role-mention": {
+                insertRoleMention(editor, mention.roleId);
+                break;
+              }
+              case "puzzle": {
+                insertPuzzle(editor, mention.puzzle._id);
+                break;
+              }
+              default:
+                mention satisfies never;
+            }
+            setCompletionAnchorRange(undefined);
+            return;
+          }
+          case "Escape": {
+            event.preventDefault();
+            setCompletionAnchorRange(undefined);
+            return;
+          }
+          default:
+            break;
+        }
+      }
+
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          // Insert soft break.  Avoid hard breaks entirely.
+          editor.insertText("\n");
+        } else {
+          // submit contents.  clear the editor.
+          if (onSubmit()) {
+            clearInput();
+          }
+        }
+      }
+    },
+    [
+      completionAnchorRange,
+      matchingMentions,
+      completionCursorIndex,
+      editor,
+      onSubmit,
+      clearInput,
+    ],
+  );
+
+  useEffect(() => {
+    if (completionAnchorRange && matchingMentions.length > 0) {
+      const el = autocompleteRef.current;
+      const domRange = ReactEditor.toDOMRange(editor, completionAnchorRange);
+      const rect = domRange.getBoundingClientRect();
+      if (el) {
+        const elRect = el.getBoundingClientRect();
+        // We wish to place the list of completions immediately above the area
+        // from which the completion was initiated.
+        //                  _______________________
+        //                 | completion candidate 1| \
+        //                 | completion candidate 2|  |-- elRect.height
+        // +---------------|_______________________| /
+        // | input box here @search        |
+        // +-------------------------------+
+        // rect.top and rect.left are the top-left of the @
+        // We're using absolute positioning, so we need to add in the viewport
+        // offset (window.scrollX and window.scrollY).  Then, we need to subtract
+        // out the height of the completion box, so that we're not on top of the
+        // @-mention, but just above it.
+
+        // On mobile, our completion candidates may get stuffed against the
+        // right border of the viewport.  Allow it to start farther left if
+        // we're up against the edge of the viewport.
+        const idealLeft = rect.left + window.scrollX;
+        let left = idealLeft;
+        if (idealLeft + elRect.width > window.innerWidth) {
+          left = window.innerWidth - elRect.width;
+        }
+        // But if the completion is too wide, make sure we keep it at least on screen.
+        if (left < 0) left = 0;
+
+        const top = rect.top + window.scrollY - elRect.height;
+
+        el.style.top = `${top}px`;
+        el.style.left = `${left}px`;
+      }
+    }
+  }, [matchingMentions.length, editor, completionAnchorRange]);
+
+  const onMentionSelected = useCallback(
+    (m: MentionMatch) => {
+      Transforms.select(editor, completionAnchorRange!);
+      switch (m.type) {
+        case "mention":
+          insertMention(editor, m.user._id);
+          break;
+        case "role-mention":
+          insertRoleMention(editor, m.roleId);
+          break;
+        case "puzzle":
+          insertPuzzle(editor, m.puzzle._id);
+          break;
+        default:
+          m satisfies never;
+      }
+      setCompletionAnchorRange(undefined);
+      ReactEditor.focus(editor);
+    },
+    [editor, completionAnchorRange],
+  );
+
+  const debugPane = DEBUG_EDITOR ? (
+    <div style={{ position: "fixed", bottom: "0", right: "0" }}>
+      <div style={{ width: "800px", overflowX: "auto", overflowY: "auto" }}>
+        <pre>{JSON.stringify(editor.children, null, 2)}</pre>
       </div>
-    ) : undefined;
+      <div>{`completionAnchorRange: ${JSON.stringify(
+        completionAnchorRange,
+      )}`}</div>
+      <div>{`completionSearchString: ${completionSearchString}`}</div>
+      <div>{`completionCursorIndex: ${completionCursorIndex}`}</div>
+    </div>
+  ) : undefined;
 
-    return (
-      <Slate editor={editor} initialValue={initialContent} onChange={onChange}>
-        {debugPane}
-        {completionAnchorRange && matchingMentions.length > 0 && (
-          <Portal>
-            <AutocompleteContainer
-              ref={ref}
-              style={{
-                top: "-9999px",
-                left: "-9999px",
-              }}
-            >
-              {matchingMentions.map((mention, i) => {
-                return (
-                  <MatchCandidate
-                    key={
-                      mention.type === "mention"
-                        ? mention.user._id
-                        : mention.roleId
-                    }
-                    mention={mention}
-                    selected={i === completionCursorIndex}
-                    onSelected={onMentionSelected}
-                  />
-                );
-              })}
-            </AutocompleteContainer>
-          </Portal>
-        )}
-        <Editable
-          ref={editableRef}
-          className={className}
-          placeholder={placeholder}
-          decorate={decorate}
-          renderElement={renderElement}
-          renderLeaf={renderLeaf}
-          renderPlaceholder={renderPlaceholder}
-          onKeyDown={onKeyDown}
-          readOnly={disabled}
-          onPaste={onPaste}
-        />
-      </Slate>
-    );
-  },
-);
+  return (
+    <Slate editor={editor} initialValue={initialContent} onChange={onChange}>
+      {debugPane}
+      {completionAnchorRange && matchingMentions.length > 0 && (
+        <Portal>
+          <AutocompleteContainer
+            ref={autocompleteRef}
+            style={{
+              top: "-9999px",
+              left: "-9999px",
+            }}
+          >
+            {matchingMentions.map((mention, i) => {
+              return (
+                <MatchCandidate
+                  key={matchKey(mention)}
+                  mention={mention}
+                  selected={i === completionCursorIndex}
+                  onSelected={onMentionSelected}
+                />
+              );
+            })}
+          </AutocompleteContainer>
+        </Portal>
+      )}
+      <Editable
+        className={className}
+        placeholder={placeholder}
+        decorate={decorate}
+        renderElement={renderElement}
+        renderLeaf={renderLeaf}
+        renderPlaceholder={renderPlaceholder}
+        onKeyDown={onKeyDown}
+        readOnly={disabled}
+      />
+    </Slate>
+  );
+};
 
 export default FancyEditor;

@@ -1,11 +1,31 @@
 import { z } from "zod";
-import { foreignKey, nonEmptyString, stringId } from "./customTypes";
+import {
+  foreignKey,
+  nonEmptyString,
+  stringId,
+} from "../typedModel/customTypes";
+import validateSchema from "../typedModel/validateSchema";
 import type { DiscordAccountType } from "./DiscordAccount";
 import DiscordAccount from "./DiscordAccount";
-import validateSchema from "./validateSchema";
 
 declare module "meteor/meteor" {
   namespace Meteor {
+    interface UserProfile {
+      [key: string]: never;
+    }
+    // Only the fields we read; accounts-* packages write more
+    interface UserServices {
+      password?: {
+        bcrypt?: string;
+      };
+      email?: {
+        verificationTokens?: {
+          token: string;
+          address: string;
+          when: Date;
+        }[];
+      };
+    }
     interface User {
       lastLogin?: Date;
       hunts?: string[];
@@ -23,10 +43,40 @@ declare module "meteor/meteor" {
       discordAccount?: DiscordAccountType;
       phoneNumber?: string;
       dingwords?: string[];
+      // How dingwords match: set for "prefix" (Match word starts, so "logic"
+      // dings on "logician"), unset or false for "word" (Match whole words).
       dingwordsOpenMatch?: boolean;
-      dingwordsMatchOnce?: string[];
-      dingwordsMatchedOnce?: Record<string, Record<string, string[]>>; // hunt -> puzzle -> "used" words
-      suppressedDingwords?: Record<string, Record<string, string[]>>; // hunt -> puzzle -> "used" words
+      // Dingwords muted per puzzle: hunt id -> puzzle id -> words (or the
+      // SUPPRESS_ALL_DINGWORDS sentinel for every dingword on that puzzle).
+      suppressedDingwords?: Record<string, Record<string, string[]>>;
+      // Hunting remotely: puzzles that need someone on site sort below the
+      // rest of their group for this user
+      isOffsite?: boolean;
+      // Whether new whiteboard comments on the cards of puzzles the user is
+      // on or has bookmarked notify them. Unset means they do.
+      boardCommentNotifications?: boolean;
+      // Voice dingwords (docs/voice-dingwords.md), all unset meaning off:
+      // whether this user's own speech in puzzle calls may be transcribed on
+      // their device, whether they want dings when someone says one of their
+      // dingwords in a call, and whether they've said not to be asked about
+      // the first again.
+      voiceTranscription?: boolean;
+      voiceDingwords?: boolean;
+      voiceTranscriptionNudgeDismissed?: boolean;
+      // Other spellings a transcriber writes for some of this user's
+      // dingwords ("shavon" for Siobhan), matched in speech only. A list
+      // rather than a map, since a dingword can hold a dot.
+      dingwordAliases?: { dingword: string; aliases: string[] }[];
+      // An account Jolly Roger made for a service (the board service), not a
+      // person: kept off profile lists and member counts
+      serviceAccount?: boolean;
+      mergedInto?: string;
+      /**
+       * The filename of the user's custom avatar stored in S3, formatted as `<contenthash>.jpeg` (where `<contenthash>`
+       * is the hex-encoded SHA-256 hash of the image data). The full S3 object key is
+       * `users/${user._id}/${user.customAvatar}`.
+       */
+      customAvatar?: string;
     }
   }
 }
@@ -42,7 +92,7 @@ export const User = z.object({
     .regex(/^[a-z0-9A-Z_]{3,15}$/)
     .optional(),
   emails: z
-    .object({ address: z.string().email(), verified: z.boolean() })
+    .object({ address: z.email(), verified: z.boolean() })
     .array()
     .optional(),
   createdAt: z.date().optional(),
@@ -64,18 +114,50 @@ export const User = z.object({
     .record(z.string(), z.record(z.string(), nonEmptyString.array()))
     .optional(),
   isOffsite: z.boolean().optional(),
+  boardCommentNotifications: z.boolean().optional(),
+  voiceTranscription: z.boolean().optional(),
+  voiceDingwords: z.boolean().optional(),
+  voiceTranscriptionNudgeDismissed: z.boolean().optional(),
+  dingwordAliases: z
+    .object({ dingword: nonEmptyString, aliases: nonEmptyString.array() })
+    .array()
+    .optional(),
+  serviceAccount: z.boolean().optional(),
+  mergedInto: foreignKey.optional(),
+  customAvatar: z
+    .string()
+    .regex(/^[a-f0-9]{64}\.jpeg$/)
+    .optional(),
 });
 validateSchema(User);
+
+export function primaryEmail(user: {
+  emails?: { address: string }[];
+}): string | undefined {
+  return user.emails?.[0]?.address;
+}
+
+export type PendingEnrollment = {
+  email?: string;
+  when?: Date;
+};
+
+// The enrollment record Meteor keeps on a user who has been invited but has
+// not yet finished creating their account. `services` is untyped in Meteor's
+// declarations, so narrow it here in one place.
+export function pendingEnrollment(user: {
+  services?: unknown;
+}): PendingEnrollment | undefined {
+  const services = user.services as
+    | { password?: { enroll?: PendingEnrollment } }
+    | undefined;
+  return services?.password?.enroll;
+}
 
 export type ProfileFields =
   | "displayName"
   | "googleAccount"
   | "discordAccount"
   | "phoneNumber"
-  | "hunts"
   | "dingwords"
-  | "dingwordsOpenMatch"
-  | "suppressedDingwords"
-  | "isOffsite";
-
-export default User;
+  | "customAvatar";

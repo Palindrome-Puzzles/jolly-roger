@@ -2,9 +2,12 @@ import { Meteor } from "meteor/meteor";
 import { useTracker } from "meteor/react-meteor-data";
 import type React from "react";
 import { useEffect, useState } from "react";
-import { Container, Navbar, Row } from "react-bootstrap";
-import { Link, Navigate, useLocation } from "react-router-dom";
-import { useAppThemeState } from "../hooks/persisted-state";
+import Col from "react-bootstrap/Col";
+import Container from "react-bootstrap/Container";
+import Navbar from "react-bootstrap/Navbar";
+import Row from "react-bootstrap/Row";
+import { useTranslation } from "react-i18next";
+import { Link, Navigate, useLocation } from "react-router";
 import App from "./App";
 import SplashPage from "./SplashPage";
 
@@ -16,14 +19,12 @@ export const useAuthenticated = () => {
     };
   }, []);
 
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     // Check if we're done logging in
-    if (loading) {
-      if (!loggingIn) {
-        setLoading(false);
-      }
+    if (loading && !loggingIn) {
+      setLoading(false);
     }
   }, [loading, loggingIn]);
 
@@ -37,19 +38,6 @@ export const AuthenticatedPage = ({
 }) => {
   const [loading, loggedIn] = useAuthenticated();
   const location = useLocation();
-  const [appTheme, setAppTheme] = useAppThemeState();
-
-  useEffect(() => {
-    // This is a bit of a hack, but I think it's going to be the only
-    // way that it works. That's because we don't have the ability to
-    // manipulate the DOM through usual React methods, so we're doing
-    // it directly instead.
-    const body = document.body;
-    body.setAttribute("data-bs-theme", appTheme ?? "light");
-    return () => {
-      body.removeAttribute("data-bs-theme");
-    };
-  }, [appTheme]);
 
   if (loading) {
     return null;
@@ -76,24 +64,25 @@ export const UnauthenticatedPage = ({
   }
 
   if (loggedIn) {
-    const { pathname = "/", search = undefined } = location.state ?? {};
+    const { pathname = "/", search } = location.state ?? {};
     return <Navigate to={{ pathname, search }} />;
   }
 
   return <SplashPage>{children}</SplashPage>;
 };
 
-export const NoAuthenticationPage = ({
-  children,
-}: {
-  children: React.ReactNode;
-}) => {
+/* Renders the same whether or not anyone is logged in */
+export const PublicPage = ({ children }: { children: React.ReactNode }) => {
+  const { t } = useTranslation();
+
   return (
     <Container>
       <Navbar>
-        <Link to="/">Jolly Roger</Link>
+        <Link to="/">{t("publicPage.homeLink", "Jolly Roger")}</Link>
       </Navbar>
-      <Row>{children}</Row>
+      <Row>
+        <Col>{children}</Col>
+      </Row>
     </Container>
   );
 };

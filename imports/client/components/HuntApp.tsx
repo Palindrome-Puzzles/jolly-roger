@@ -1,25 +1,29 @@
 import { Meteor } from "meteor/meteor";
-import { useSubscribe, useTracker } from "meteor/react-meteor-data";
-import React, { useCallback, useEffect, useMemo } from "react";
+import { useTracker } from "meteor/react-meteor-data";
+import React, { useCallback, useMemo } from "react";
 import Alert from "react-bootstrap/Alert";
 import Button from "react-bootstrap/Button";
 import ButtonToolbar from "react-bootstrap/ButtonToolbar";
 import Modal from "react-bootstrap/Modal";
 import { createPortal } from "react-dom";
-import { Outlet, useNavigate, useParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { Outlet, useNavigate, useParams } from "react-router";
 import type { HuntType } from "../../lib/models/Hunts";
 import Hunts from "../../lib/models/Hunts";
+import { primaryEmail } from "../../lib/models/User";
 import {
   userMayAddUsersToHunt,
   userMayUpdateHunt,
 } from "../../lib/permission_stubs";
 import huntForHuntApp from "../../lib/publications/huntForHuntApp";
+import tagSynonymsForHuntApp from "../../lib/publications/tagSynonymsForHuntApp";
+import userStatusForHuntApp from "../../lib/publications/userStatusForHuntApp";
 import acceptUserHuntTerms from "../../methods/acceptUserHuntTerms";
 import addHuntUser from "../../methods/addHuntUser";
-import setUserStatus from "../../methods/setUserStatus";
 import undestroyHunt from "../../methods/undestroyHunt";
 import { useBreadcrumb } from "../hooks/breadcrumb";
 import useDocumentTitle from "../hooks/useDocumentTitle";
+import useDocumentVisible from "../hooks/useDocumentVisible";
 import useTypedSubscribe from "../hooks/useTypedSubscribe";
 import Markdown from "./Markdown";
 
@@ -41,7 +45,9 @@ const HuntDeletedError = React.memo(
     }, [canUndestroy, undestroy]);
 
     const navigate = useNavigate();
-    const goBack = useCallback(() => navigate(-1), [navigate]);
+    const goBack = useCallback(() => {
+      void navigate(-1);
+    }, [navigate]);
 
     return (
       <div>
@@ -63,31 +69,38 @@ const HuntDeletedError = React.memo(
 
 const HuntMemberError = React.memo(
   ({ hunt, canJoin }: { hunt: HuntType; canJoin: boolean }) => {
+    const { t } = useTranslation();
+
     const join = useCallback(() => {
       const user = Meteor.user();
-      if (!user?.emails) {
+      if (!user) {
         return;
       }
-      const email = user.emails[0];
+      const email = primaryEmail(user);
       if (!email) {
         return;
       }
-      addHuntUser.call({ huntId: hunt._id, email: email.address });
+      addHuntUser.call({ huntId: hunt._id, email });
     }, [hunt._id]);
 
     const joinButton = useMemo(() => {
       if (canJoin) {
         return (
           <Button variant="primary" onClick={join}>
-            Use operator permissions to join
+            {t(
+              "huntApp.joinWithAdminPermissions",
+              "Use admin permissions to join",
+            )}
           </Button>
         );
       }
       return null;
-    }, [canJoin, join]);
+    }, [canJoin, join, t]);
 
     const navigate = useNavigate();
-    const goBack = useCallback(() => navigate(-1), [navigate]);
+    const goBack = useCallback(() => {
+      void navigate(-1);
+    }, [navigate]);
 
     return (
       <div>
@@ -110,29 +123,9 @@ const HuntMemberError = React.memo(
 
 const HuntApp = React.memo(() => {
   const huntId = useParams<"huntId">().huntId!;
+
   const huntLoading = useTypedSubscribe(huntForHuntApp, { huntId });
   const loading = huntLoading();
-
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      const status = document.visibilityState === "visible" ? "online" : "away";
-      setUserStatus.call({ hunt: huntId, type: "status", status: status });
-    };
-    handleVisibilityChange();
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-      setUserStatus.call({ hunt: huntId, type: "status", status: "offline" });
-    };
-  }, [huntId]);
-
-  useSubscribe(
-    "userStatus.inc",
-    huntId,
-    "status",
-    document.visibilityState === "visible" ? "online" : "away",
-  );
 
   const hunt = useTracker(() => Hunts.findOneAllowingDeleted(huntId), [huntId]);
   const { member, canUndestroy, canJoin, mustAcceptTerms } = useTracker(() => {
@@ -150,6 +143,22 @@ const HuntApp = React.memo(() => {
     () => acceptUserHuntTerms.call({ huntId }),
     [huntId],
   );
+
+  // Presence in the hunt: online while the tab is visible, away while it's
+  // hidden, offline once we leave. This subscription is the only thing that
+  // records it. It's made again with the new status when the tab is shown or
+  // hidden, and stopping it (leaving the hunt, closing the tab, losing the
+  // connection) marks this connection offline.
+  const visible = useDocumentVisible();
+  useTypedSubscribe(member ? userStatusForHuntApp : undefined, {
+    hunt: huntId,
+    status: visible ? "online" : "away",
+  });
+
+  // The server-wide tag synonym table, which tag chips, sorting and search
+  // read tags through (see useTagSynonyms). Until it arrives they use the
+  // built-in one.
+  useTypedSubscribe(tagSynonymsForHuntApp);
 
   useBreadcrumb({
     title: loading || !hunt ? "loading..." : hunt.name,

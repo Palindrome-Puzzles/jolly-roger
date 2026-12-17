@@ -1,16 +1,16 @@
 import { promisify } from "node:util";
 import { Meteor } from "meteor/meteor";
-import { render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
+import { assert } from "chai";
 import type React from "react";
-import { act } from "react";
-import type { Location, NavigateFunction, RouteObject } from "react-router-dom";
+import type { Location, NavigateFunction, RouteObject } from "react-router";
 import {
   MemoryRouter,
   Routes as ReactRouterRoutes,
   Route,
   useLocation,
   useNavigate,
-} from "react-router-dom";
+} from "react-router";
 import FixtureHunt from "../../imports/FixtureHunt";
 import Logger from "../../imports/Logger";
 import addHuntUser from "../../imports/methods/addHuntUser";
@@ -39,11 +39,12 @@ if (Meteor.isClient) {
     require("../../imports/client/components/Routes").default;
   const {
     AuthenticatedRouteList,
+    PublicRouteList,
     UnauthenticatedRouteList,
   }: typeof import("../../imports/client/components/Routes") = require("../../imports/client/components/Routes");
 
-  const location: React.MutableRefObject<Location | null> = { current: null };
-  const navigate: React.MutableRefObject<NavigateFunction | null> = {
+  const location: React.RefObject<Location | null> = { current: null };
+  const navigate: React.RefObject<NavigateFunction | null> = {
     current: null,
   };
 
@@ -97,6 +98,7 @@ if (Meteor.isClient) {
         huntId: fixtureHunt,
         puzzleId: fixturePuzzle,
         userId: Meteor.userId()!,
+        sourceUserId: Meteor.userId()!,
         invitationCode: "abcdef123456",
       };
 
@@ -140,7 +142,7 @@ if (Meteor.isClient) {
           render(<TestApp />);
           await act(async () => {
             await stabilize();
-            navigate.current!(url);
+            await navigate.current!(url);
             await stabilize();
           });
         });
@@ -162,10 +164,56 @@ if (Meteor.isClient) {
           render(<TestApp />);
           await act(async () => {
             await stabilize();
-            navigate.current!(url);
+            await navigate.current!(url);
             await stabilize();
           });
         });
+      });
+    });
+
+    describe("which need no authentication", function () {
+      const rendersWithoutRedirect = (p: string) => {
+        it(`works for path ${p}`, async function () {
+          const url = substituteUrl(p);
+          if (!url) {
+            this.skip();
+          }
+
+          // Start on the page itself: navigating there from / (as the tests
+          // above do) can lose a race with the root redirect to /login
+          const { container } = render(
+            <MemoryRouter initialEntries={[url]}>
+              <Routes />
+              <ReactRouterRoutes>
+                <Route path="*" element={<LocationCapture />} />
+              </ReactRouterRoutes>
+            </MemoryRouter>,
+          );
+          await act(async () => {
+            await stabilize();
+          });
+          assert.equal(location.current?.pathname, url);
+          assert.isNotNull(
+            container.querySelector("h1"),
+            "The page should render its content",
+          );
+        });
+      };
+
+      describe("when logged out", function () {
+        before(async function () {
+          await promisify(Meteor.logout)();
+        });
+
+        enumeratePaths(PublicRouteList).forEach(rendersWithoutRedirect);
+      });
+
+      describe("when logged in", function () {
+        before(async function () {
+          await promisify(Meteor.loginWithPassword)(USER_EMAIL, USER_PASSWORD);
+        });
+
+        enumeratePaths(PublicRouteList).forEach(rendersWithoutRedirect);
       });
     });
   });

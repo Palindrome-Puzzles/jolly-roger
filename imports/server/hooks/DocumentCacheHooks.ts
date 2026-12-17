@@ -1,31 +1,34 @@
-import { Meteor } from "meteor/meteor";
+import Logger from "../../Logger";
 import Puzzles from "../../lib/models/Puzzles";
-import { checkAndReplenishDocumentCache } from "../methods/replenishDocumentCache";
+import { replenishDocumentCache } from "../documentCache";
 import type Hookset from "./Hookset";
+
+// Puzzle activity is the signal that a hunt's document cache is being drawn
+// down, so top it back up. The refill runs in the background: it can take a
+// while and the other hooks (announcements, notifications) shouldn't wait on
+// it.
+async function replenishForPuzzle(puzzleId: string) {
+  const puzzle = await Puzzles.findOneAllowingDeletedAsync(puzzleId);
+  if (!puzzle) {
+    return;
+  }
+  replenishDocumentCache(puzzle.hunt).catch((error) => {
+    Logger.error("Document cache replenishment failed", {
+      hunt: puzzle.hunt,
+      error,
+    });
+  });
+}
 
 const DocumentCacheHooks: Hookset = {
   name: "DocumentCacheHooks",
 
-  async onPuzzleCreated(puzzleId: string) {
-    const puzzle = await Puzzles.findOneAsync(puzzleId);
-    if (puzzle) {
-      // Use Meteor.defer to ensure the hook doesn't block other
-      // startup/creation tasks or puzzle announcements.
-      Meteor.defer(async () => {
-        await checkAndReplenishDocumentCache(puzzle.hunt);
-      });
-    }
+  onPuzzleCreated(puzzleId: string) {
+    return replenishForPuzzle(puzzleId);
   },
 
-  async onPuzzleSolved(puzzleId: string) {
-    const puzzle = await Puzzles.findOneAsync(puzzleId);
-    if (puzzle) {
-      // Use Meteor.defer to ensure the hook doesn't block other
-      // startup/creation tasks or puzzle announcements.
-      Meteor.defer(async () => {
-        await checkAndReplenishDocumentCache(puzzle.hunt);
-      });
-    }
+  onPuzzleSolved(puzzleId: string) {
+    return replenishForPuzzle(puzzleId);
   },
 };
 

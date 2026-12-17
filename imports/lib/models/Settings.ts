@@ -1,8 +1,10 @@
 import { z } from "zod";
-import { nonEmptyString } from "./customTypes";
-import type { ModelType } from "./Model";
-import SoftDeletedModel from "./SoftDeletedModel";
-import withCommon from "./withCommon";
+import { TagSynonymRuleSchema } from "../tagNames";
+import { nonEmptyString } from "../typedModel/customTypes";
+import type { ModelType } from "../typedModel/Model";
+import { Url } from "../typedModel/regexes";
+import SoftDeletedModel from "../typedModel/SoftDeletedModel";
+import withCommon from "../typedModel/withCommon";
 
 const SettingDiscriminatedUnion = z.discriminatedUnion("name", [
   z.object({
@@ -50,12 +52,28 @@ const SettingDiscriminatedUnion = z.discriminatedUnion("name", [
     value: z.object({ teamName: nonEmptyString }),
   }),
   z.object({
+    name: z.literal("language"),
+    value: z.object({ language: nonEmptyString }),
+  }),
+  z.object({
     name: z.literal("google.script"),
     value: z.object({
       sharedSecret: nonEmptyString,
       scriptId: nonEmptyString,
       contentHash: nonEmptyString,
       endpointUrl: nonEmptyString.optional(),
+    }),
+  }),
+  z.object({
+    // The board service that hunt boards are created on and embedded from:
+    // where it is, the secret shared with it (it signs the tokens viewers
+    // carry and is the bearer secret on its API), and the Jolly Roger
+    // account the service reads hunts as, which configureBoardService makes.
+    name: z.literal("board.service"),
+    value: z.object({
+      url: z.string().regex(Url),
+      secret: nonEmptyString,
+      serviceUserId: nonEmptyString,
     }),
   }),
   z.object({
@@ -66,10 +84,33 @@ const SettingDiscriminatedUnion = z.discriminatedUnion("name", [
     }),
   }),
   z.object({
+    // The voice dingword model files installed in the image bucket, under
+    // this prefix (see imports/lib/voiceModel.ts)
+    name: z.literal("voice.model"),
+    value: z.object({
+      prefix: nonEmptyString,
+      installedAt: z.date(),
+    }),
+  }),
+  z.object({
+    // The passage people read for a voice sample on this server, replacing
+    // DEFAULT_VOICE_SAMPLE_PASSAGE in imports/lib/voiceSamplePassage.ts
+    name: z.literal("voice.samplePassage"),
+    value: z.object({ text: nonEmptyString }),
+  }),
+  z.object({
     name: z.literal("server.settings"),
     value: z.object({
+      // Comma-separated tag names that new hunts start with, overriding the
+      // built-in list in imports/lib/defaultHuntTags.ts.
       defaultHuntTags: nonEmptyString.optional(),
     }),
+  }),
+  z.object({
+    // Tag synonyms for every hunt, replacing TAG_SYNONYMS in
+    // imports/lib/tagNames.ts. An empty list turns synonyms off.
+    name: z.literal("tag.synonyms"),
+    value: z.object({ rules: TagSynonymRuleSchema.array() }),
   }),
 ]);
 

@@ -6,19 +6,19 @@ import publishJoinedQuery from "../publishJoinedQuery";
 import definePublication from "./definePublication";
 
 definePublication(puzzleNotificationsForSelf, {
-  run() {
+  async run() {
     if (!this.userId) {
       return [];
     }
 
-    publishJoinedQuery(
+    await publishJoinedQuery(
       this,
       {
         model: PuzzleNotifications,
         foreignKeys: [
           {
             field: "puzzle",
-            join: { model: Puzzles },
+            join: { model: Puzzles, allowDeleted: true },
           },
           {
             field: "hunt",

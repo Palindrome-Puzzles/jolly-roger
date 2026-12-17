@@ -15,6 +15,7 @@ import {
 } from "react";
 import OverlayTrigger from "react-bootstrap/OverlayTrigger";
 import Tooltip from "react-bootstrap/Tooltip";
+import { useTranslation } from "react-i18next";
 import styled from "styled-components";
 import Flags from "../../Flags";
 import { RECENT_ACTIVITY_TIME_WINDOW_MS } from "../../lib/config/webrtc";
@@ -22,16 +23,23 @@ import type { DiscordAccountType } from "../../lib/models/DiscordAccount";
 import MeteorUsers from "../../lib/models/MeteorUsers";
 import CallHistories from "../../lib/models/mediasoup/CallHistories";
 import Peers from "../../lib/models/mediasoup/Peers";
+import type { ViewerStatus } from "../../lib/presenceStatus";
+import { viewerStatus } from "../../lib/presenceStatus";
 import relativeTimeFormat from "../../lib/relativeTimeFormat";
-import type { Action, CallState } from "../hooks/useCallState";
+import micTap from "../audio/micTap";
+import type { Action, CallState, JoinCallOptions } from "../hooks/useCallState";
 import { CallJoinState } from "../hooks/useCallState";
+import useDocumentVisible from "../hooks/useDocumentVisible";
+import useNow from "../hooks/useNow";
+import usePushToTalk from "../hooks/usePushToTalk";
 import useSubscribeAvatars from "../hooks/useSubscribeAvatars";
 import { Subscribers } from "../subscribers";
-import type { Theme } from "../theme";
 import { trace } from "../tracing";
-import { PREFERRED_AUDIO_DEVICE_STORAGE_KEY } from "./AudioConfig";
+import useVoiceTranscription from "../voice/useVoiceTranscription";
 import Avatar from "./Avatar";
 import CallSection from "./CallSection";
+import { PersonActions, SideBadge, useSideWords } from "./PersonActions";
+import { usePersonSide } from "./puzzleSides";
 import { PuzzlePagePadding } from "./styling/constants";
 import {
   AVActions,
@@ -42,14 +50,22 @@ import {
   PeopleListDiv,
 } from "./styling/PeopleComponents";
 
-const ACTIVE_SLACK_MS = 1 * 60 * 1000;
-const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+// Viewers are listed online first, then idle, then away
+
+const VIEWER_STATUS_RANK: Record<ViewerStatus, number> = {
+  online: 0,
+  idle: 1,
+  away: 2,
+};
 
 interface ViewerSubscriber {
   user: string;
   name: string | undefined;
   discordAccount: DiscordAccountType | undefined;
+  customAvatar: string | undefined;
   tab: string | undefined;
+  // Viewers only; callers get no dot
+  status?: ViewerStatus;
 }
 
 interface PersonBoxProps extends ViewerSubscriber {
@@ -57,23 +73,23 @@ interface PersonBoxProps extends ViewerSubscriber {
   popperBoundaryRef: React.RefObject<HTMLElement | null>;
 }
 
-const ActivityDot = styled.div<{ $status: "online" | "idle" | "away" }>`
+const ActivityDot = styled.div<{ $status: ViewerStatus }>`
   position: absolute;
   bottom: 0;
   right: 0;
   width: 12px;
   height: 12px;
-  border-radius: 0;
   border: 2px solid ${({ theme }) => theme.colors.chatterSectionBackground};
-  background-color: ${({ $status }) => {
-    // biome-ignore lint/style/useDefaultSwitchClause: These are exhaustive cases
+  background-color: ${({ $status, theme }) => {
     switch ($status) {
       case "online":
-        return "#28a745"; // Success green
+        return theme.colors.presence.online;
       case "idle":
-        return "#ffc107"; // Warning yellow
+        return theme.colors.presence.idle;
       case "away":
-        return "#6c757d"; // Secondary grey
+        return theme.colors.presence.away;
+      default:
+        return $status satisfies never;
     }
   }};
   z-index: 1;
@@ -83,11 +99,23 @@ const ViewerPersonBox = ({
   user,
   name,
   discordAccount,
+  customAvatar,
   children,
   status,
   popperBoundaryRef,
 }: PersonBoxProps) => {
   const id = useId();
+  const { t } = useTranslation();
+  const side = usePersonSide(user);
+  const sideWords = useSideWords();
+  const isSelf = user === Meteor.userId();
+
+  let statusSuffix = "";
+  if (status === "idle") {
+    statusSuffix = t("chat.viewerIdle", " (idle)");
+  } else if (status === "away") {
+    statusSuffix = t("chat.viewerAway", " (away)");
+  }
 
   return (
     <OverlayTrigger
@@ -107,21 +135,24 @@ const ViewerPersonBox = ({
       overlay={
         <Tooltip id={id}>
           {name}
-          {status && status !== "online" ? ` (${status})` : ""}
+          {side && `, ${sideWords(side)}`}
+          {statusSuffix}
         </Tooltip>
       }
     >
       <PeopleItemDiv>
-        <div style={{ position: "relative" }}>
+        <PersonActions user={user} side={isSelf ? undefined : side}>
           <Avatar
             _id={user}
             displayName={name}
             discordAccount={discordAccount}
+            customAvatar={customAvatar}
             size={44}
           />
-          {children}
-          {status && <ActivityDot $status={status} />}
-        </div>
+        </PersonActions>
+        {children}
+        {side && <SideBadge side={side} />}
+        {status && <ActivityDot $status={status} />}
       </PeopleItemDiv>
     </OverlayTrigger>
   );
@@ -132,7 +163,7 @@ const PeopleListHeader = styled(ChatterSubsectionHeader)`
   text-indent: -1rem;
 `;
 
-const ChatterSection = styled.section<{ theme: Theme }>`
+const ChatterSection = styled.section`
   flex: 0;
   background-color: ${({ theme }) => theme.colors.chatterSectionBackground};
   font-size: 12px;
@@ -149,6 +180,7 @@ const ChatPeople = ({
   onHeightChange,
   callState,
   callDispatch,
+  joinCall,
 }: {
   huntId: string;
   puzzleId: string;
@@ -156,15 +188,22 @@ const ChatPeople = ({
   onHeightChange: () => void;
   callState: CallState;
   callDispatch: React.Dispatch<Action>;
+  joinCall: (options?: JoinCallOptions) => void;
 }) => {
-  const [error, setError] = useState<string>("");
-  const [pushedToTalk, setPushedToTalk] = useState<boolean>(false);
   const chatterRef = useRef<HTMLDivElement>(null);
 
-  const { audioControls, audioState } = callState;
+  const { audioControls } = callState;
+  const tap = micTap(callState);
+  const voice = useVoiceTranscription({
+    huntId,
+    puzzleId,
+    tap,
+    peerId: callState.selfPeer?._id,
+    muted: audioControls.muted || audioControls.deafened,
+  });
 
-  const [callersExpanded, setCallersExpanded] = useState<boolean>(true);
-  const [viewersExpanded, setViewersExpanded] = useState<boolean>(true);
+  const [callersExpanded, setCallersExpanded] = useState(true);
+  const [viewersExpanded, setViewersExpanded] = useState(true);
 
   const subscriberTopic = `puzzle:${puzzleId}`;
   const subscribersLoading = useSubscribe("subscribers.fetch", subscriberTopic);
@@ -185,15 +224,23 @@ const ChatPeople = ({
   const rtcDisabled = useTracker(() => Flags.active("disable.webrtc"), []);
 
   const recentVoiceActivity = useTracker(
-    () => CallHistories.findOne({ call: puzzleId })?.updatedAt,
+    () => CallHistories.findOne({ call: puzzleId })?.lastActivity,
     [puzzleId],
   );
   const [voiceActivityRelative, setVoiceActivityRelative] = useState<string>();
+
+  const { t } = useTranslation();
+
+  // Viewer status dots age out, so refresh them every minute while the tab is
+  // visible
+  const visible = useDocumentVisible();
+  const now = useNow(visible ? 60 * 1000 : null);
+
   useEffect(() => {
     let interval: number | undefined;
     if (recentVoiceActivity) {
       const formatter = () =>
-        relativeTimeFormat(recentVoiceActivity, {
+        relativeTimeFormat(recentVoiceActivity, t, {
           minimumUnit: Meteor.isDevelopment ? "second" : "minute",
         });
       setVoiceActivityRelative(formatter());
@@ -206,7 +253,7 @@ const ChatPeople = ({
         Meteor.clearInterval(interval);
       }
     };
-  }, [recentVoiceActivity]);
+  }, [recentVoiceActivity, t]);
 
   const { unknown, viewers, rtcViewers } = useTracker(() => {
     if (loading) {
@@ -241,6 +288,7 @@ const ChatPeople = ({
         user: user._id,
         name: user.displayName,
         discordAccount: user.discordAccount,
+        customAvatar: user.customAvatar,
         tab: p.tab,
       });
       rtcViewerIndex[user._id] = true;
@@ -258,35 +306,28 @@ const ChatPeople = ({
         return;
       }
 
-      let status: "online" | "idle" | "away" = "online";
-      const userLastSeen = Date.now() - s.updatedAt;
-      if (s.visible) {
-        status = "online";
-      } else if (!s.visible && userLastSeen < ACTIVE_SLACK_MS) {
-        status = "online";
-      } else if (!s.visible && userLastSeen < IDLE_TIMEOUT_MS) {
-        status = "idle";
-      } else {
-        status = "away";
-      }
-
       viewersAcc.push({
         user: s.user,
         name: user.displayName,
         discordAccount: user.discordAccount,
+        customAvatar: user.customAvatar,
         tab: undefined,
-        status,
+        status: viewerStatus(s, now),
       });
     });
 
-    viewersAcc.sort((a, b) => b.status.localeCompare(a.status));
+    viewersAcc.sort(
+      (a, b) =>
+        VIEWER_STATUS_RANK[a.status ?? "online"] -
+        VIEWER_STATUS_RANK[b.status ?? "online"],
+    );
 
     return {
       unknown: unknownCount,
       viewers: viewersAcc,
       rtcViewers: rtcViewersAcc,
     };
-  }, [loading, subscriberTopic, huntId, puzzleId]);
+  }, [loading, subscriberTopic, huntId, puzzleId, now]);
 
   const toggleCallersExpanded = useCallback(() => {
     setCallersExpanded((prevState) => {
@@ -302,159 +343,20 @@ const ChatPeople = ({
 
   const { muted, deafened } = audioControls;
 
-  const maybePushToTalk = useCallback(
-    (e: KeyboardEvent) => {
-      if (
-        e.ctrlKey &&
-        e.key === " " &&
-        e.type === "keydown" &&
-        !pushedToTalk &&
-        muted &&
-        !e.repeat
-      ) {
-        e.preventDefault();
-        setPushedToTalk(true);
-        callDispatch({ type: "toggle-mute" });
-      } else if (
-        e.key === " " &&
-        e.type === "keyup" &&
-        pushedToTalk &&
-        !muted
-      ) {
-        e.preventDefault();
-        callDispatch({ type: "toggle-mute" });
-        setPushedToTalk(false);
-      }
-    },
-    [callDispatch, muted, pushedToTalk],
-  );
+  const onJoinCall = useCallback(() => {
+    joinCall();
+  }, [joinCall]);
 
-  useEffect(() => {
-    if (callState.callState === CallJoinState.IN_CALL) {
-      window.addEventListener("keydown", maybePushToTalk);
-      window.addEventListener("keyup", maybePushToTalk);
+  const onJoinCallMuted = useCallback(() => {
+    joinCall({ muted: true });
+  }, [joinCall]);
 
-      return () => {
-        window.removeEventListener("keydown", maybePushToTalk);
-        window.removeEventListener("keyup", maybePushToTalk);
-        if (pushedToTalk) {
-          setPushedToTalk(false);
-        }
-      };
-    } else {
-      window.removeEventListener("keydown", maybePushToTalk);
-      window.removeEventListener("keyup", maybePushToTalk);
+  usePushToTalk({
+    inCall: callState.callState === CallJoinState.IN_CALL,
+    audioControls,
+    callDispatch,
+  });
 
-      if (pushedToTalk) {
-        setPushedToTalk(false);
-      }
-
-      return () => {};
-    }
-  }, [callState.callState, maybePushToTalk, pushedToTalk]);
-
-  const joinCall = useCallback(() => {
-    void (async () => {
-      trace("ChatPeople joinCall");
-      if (navigator.mediaDevices) {
-        callDispatch({ type: "request-capture" });
-        const preferredAudioDeviceId =
-          localStorage.getItem(PREFERRED_AUDIO_DEVICE_STORAGE_KEY) ?? undefined;
-        // Get the user media stream.
-        const mediaStreamConstraints = {
-          audio: {
-            echoCancellation: { ideal: true },
-            autoGainControl: { ideal: true },
-            noiseSuppression: { ideal: true },
-            deviceId: preferredAudioDeviceId,
-          },
-          // TODO: conditionally allow video if enabled by feature flag?
-        };
-
-        let mediaSource: MediaStream;
-        try {
-          mediaSource = await navigator.mediaDevices.getUserMedia(
-            mediaStreamConstraints,
-          );
-        } catch (e) {
-          setError(`Couldn't get local microphone: ${(e as Error).message}`);
-          callDispatch({ type: "capture-error", error: e as Error });
-          return;
-        }
-
-        const AudioContext =
-          window.AudioContext ||
-          (window as { webkitAudioContext?: AudioContext }).webkitAudioContext;
-        const audioContext = new AudioContext();
-
-        callDispatch({
-          type: "join-call",
-          audioState: {
-            mediaSource,
-            audioContext,
-          },
-        });
-      } else {
-        const msg =
-          "Couldn't get local microphone: browser denies access on non-HTTPS origins";
-        setError(msg);
-        callDispatch({ type: "capture-error", error: new Error(msg) });
-      }
-    })();
-  }, [callDispatch]);
-
-  const joinMuted = useCallback(() => {
-    void (async () => {
-      trace("ChatPeople joinCall");
-      if (navigator.mediaDevices) {
-        callDispatch({ type: "request-capture" });
-        const preferredAudioDeviceId =
-          localStorage.getItem(PREFERRED_AUDIO_DEVICE_STORAGE_KEY) ?? undefined;
-        // Get the user media stream.
-        const mediaStreamConstraints = {
-          audio: {
-            echoCancellation: { ideal: true },
-            autoGainControl: { ideal: true },
-            noiseSuppression: { ideal: true },
-            deviceId: preferredAudioDeviceId,
-          },
-          // TODO: conditionally allow video if enabled by feature flag?
-        };
-
-        let mediaSource: MediaStream;
-        try {
-          mediaSource = await navigator.mediaDevices.getUserMedia(
-            mediaStreamConstraints,
-          );
-        } catch (e) {
-          setError(`Couldn't get local microphone: ${(e as Error).message}`);
-          callDispatch({ type: "capture-error", error: e as Error });
-          return;
-        }
-
-        const AudioContext =
-          window.AudioContext ||
-          (window as { webkitAudioContext?: AudioContext }).webkitAudioContext;
-        const audioContext = new AudioContext();
-
-        callDispatch({
-          type: "join-call",
-          audioState: {
-            mediaSource,
-            audioContext,
-          },
-          initialMute: true,
-        });
-      } else {
-        const msg =
-          "Couldn't get local microphone: browser denies access on non-HTTPS origins";
-        setError(msg);
-        callDispatch({ type: "capture-error", error: new Error(msg) });
-      }
-    })();
-  }, [callDispatch]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies(disabled): We want the parent to re-render when anything might have changed our rendered size
   useLayoutEffect(() => {
     trace("ChatPeople useLayoutEffect", {
       loading,
@@ -479,6 +381,8 @@ const ChatPeople = ({
     viewersExpanded,
     callState,
     voiceActivityRelative,
+    // Note: disabled is unused in the effect, but we want the parent to
+    // re-render when anything might have changed our rendered size
     disabled,
   ]);
 
@@ -495,29 +399,32 @@ const ChatPeople = ({
       case CallJoinState.CHAT_ONLY:
       case CallJoinState.REQUESTING_STREAM: {
         const joinLabel =
-          rtcViewers.length > 0 ? "Join audio call" : "Start audio call";
-        const joinMutedButton = rtcViewers.length > 0 && (
-          <AVButton variant="secondary" size="sm" onClick={joinMuted}>
-            Join muted
-          </AVButton>
-        );
+          rtcViewers.length > 0
+            ? t("audio.joinCall", "Join audio call")
+            : t("audio.startCall", "Start audio call");
         return (
           <>
             <AVActions>
-              <AVButton variant="primary" size="sm" onClick={joinCall}>
+              <AVButton variant="primary" size="sm" onClick={onJoinCall}>
                 {joinLabel}
               </AVButton>
-              {joinMutedButton}
+              {rtcViewers.length > 0 && (
+                <AVButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={onJoinCallMuted}
+                >
+                  {t("audio.joinMuted", "Join muted")}
+                </AVButton>
+              )}
             </AVActions>
             <ChatterSubsection>
               <PeopleListHeader onClick={toggleCallersExpanded}>
-                <FontAwesomeIcon fixedWidth icon={callersHeaderIcon} />
-                {`${rtcViewers.length} caller${
-                  rtcViewers.length !== 1 ? "s" : ""
-                }`}
+                <FontAwesomeIcon icon={callersHeaderIcon} />
+                {`${rtcViewers.length} ${t("audio.caller", { count: rtcViewers.length })}`}
                 {voiceActivityRelative && (
                   <>
-                    {" (last voice activity: "}
+                    {` (${t("audio.lastVoiceActivity", "last voice activity")}: `}
                     {voiceActivityRelative})
                   </>
                 )}
@@ -536,22 +443,27 @@ const ChatPeople = ({
         );
       }
       case CallJoinState.IN_CALL:
+        // In the call, the tap is always there (joinCall sets both halves)
+        if (!tap) {
+          return null;
+        }
         return (
           <CallSection
             muted={muted || deafened}
             deafened={deafened}
-            audioContext={audioState!.audioContext!}
-            localStream={audioState!.mediaSource!}
+            audioContext={tap.audioContext}
+            localStream={tap.localStream}
             callersExpanded={callersExpanded}
             onToggleCallersExpanded={toggleCallersExpanded}
             callState={callState}
             callDispatch={callDispatch}
+            voice={voice}
           />
         );
       case CallJoinState.STREAM_ERROR:
-        return <div>{`ERROR GETTING MIC: ${error}`}</div>;
+        return <div>{`ERROR GETTING MIC: ${callState.error?.message}`}</div>;
       default:
-        // Unreachable.  TypeScript knows this, but eslint doesn't.
+        // Unreachable.  TypeScript knows this, but oxlint doesn't.
         return <div />;
     }
   })();
@@ -563,8 +475,8 @@ const ChatPeople = ({
       {!rtcDisabled && !disabled && callersSubsection}
       <ChatterSubsection ref={chatterRef}>
         <PeopleListHeader onClick={toggleViewersExpanded}>
-          <FontAwesomeIcon fixedWidth icon={viewersHeaderIcon} />
-          {`${totalViewers} viewer${totalViewers !== 1 ? "s" : ""}`}
+          <FontAwesomeIcon icon={viewersHeaderIcon} />
+          {`${totalViewers} ${t("chat.viewer", { count: totalViewers })}`}
         </PeopleListHeader>
         <PeopleListDiv $collapsed={!viewersExpanded}>
           {viewers.map((viewer) => (

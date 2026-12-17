@@ -1,15 +1,10 @@
 import { Mongo } from "meteor/mongo";
+import {
+  ACTIVITY_HISTORY_SUMMARIES,
+  type ActivityHistorySummary,
+} from "../lib/puzzleHistory";
 
-const ACTIVITY_GRAPH_COLLECTION = "activityHistorySummaries";
-export interface AggregatedActivityDataPoint {
-  _id: string;
-  huntId: string;
-  dayOfWeek: number; // 0 (Sun) - 6 (Sat)
-  hour: number;
-  type: "Call" | "Chat" | "Document";
-  count: number;
-}
-
-export default new Mongo.Collection<AggregatedActivityDataPoint>(
-  ACTIVITY_GRAPH_COLLECTION,
+// Pseudo-collection fed by activitySummaryForUser
+export default new Mongo.Collection<ActivityHistorySummary>(
+  ACTIVITY_HISTORY_SUMMARIES,
 );

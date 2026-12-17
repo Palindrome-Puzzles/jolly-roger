@@ -1,7 +1,7 @@
 // This runs in Google's Apps Script environment, and is thus only sort of
 // JavaScript.
 
-/* global ContentService, SpreadsheetApp, Utilities */
+/* global ContentService, HtmlService, SpreadsheetApp, Utilities */
 
 const SHARED_SECRET = "{{secret}}";
 
@@ -145,7 +145,16 @@ const METHODS = {
   },
 };
 
-// biome-ignore lint/correctness/noUnusedVariables: This is part of the Apps Script API
+function doGet() {
+  const userKey = Session.getTemporaryActiveUserKey();
+  const ok = userKey !== "";
+  const output = HtmlService.createHtmlOutputFromFile("cookie-test");
+  const html = output.getContent().replace("{{ok}}", ok ? "true" : "false");
+  return HtmlService.createHtmlOutput(html).setXFrameOptionsMode(
+    HtmlService.XFrameOptionsMode.ALLOWALL,
+  );
+}
+
 function doPost(e) {
   if (e.postData?.type !== "application/json") {
     return ContentService.createTextOutput(

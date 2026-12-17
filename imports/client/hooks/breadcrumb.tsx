@@ -11,7 +11,9 @@ import Logger from "../../Logger";
 
 type Crumb = {
   path: string;
-  title: string | React.ReactNode;
+  // A crumb may be an icon rather than text; hoverText then names it for
+  // tooltips and screen readers.
+  title: React.ReactNode;
   hoverText?: string;
 };
 
@@ -30,14 +32,14 @@ type BreadcrumbSubscribeCallback = (crumbs: CrumbWithId[]) => void;
 type BreadcrumbContextType = {
   addCrumb: (
     path: string,
-    title: string | React.ReactNode,
+    title: React.ReactNode,
     hoverText?: string,
   ) => CrumbId;
   removeCrumb: (crumbId: CrumbId) => void;
   updateCrumb: (
     crumbId: CrumbId,
     path: string,
-    title: string | React.ReactNode,
+    title: React.ReactNode,
     hoverText?: string,
   ) => void;
   subscribe: (
@@ -45,12 +47,13 @@ type BreadcrumbContextType = {
   ) => BreadcrumbSubscribeHandle;
 };
 
+// Log output is JSON-formatted, and an element title would drag its owner
+// fibre along with it.
+const loggableTitle = (title: React.ReactNode) =>
+  typeof title === "string" ? title : "<element>";
+
 const defaultCallbacks: BreadcrumbContextType = {
-  addCrumb: (
-    _path: string,
-    _title: string | React.ReactNode,
-    _hoverText?: string,
-  ) => {
+  addCrumb: (_path: string, _title: React.ReactNode, _hoverText?: string) => {
     return Random.id();
   },
   removeCrumb: (_crumbId: CrumbId) => {
@@ -59,7 +62,7 @@ const defaultCallbacks: BreadcrumbContextType = {
   updateCrumb: (
     _crumbId: CrumbId,
     _path: string,
-    _title: string | React.ReactNode,
+    _title: React.ReactNode,
     _hoverText?: string,
   ) => {
     /* noop */
@@ -73,8 +76,7 @@ const defaultCallbacks: BreadcrumbContextType = {
   },
 };
 
-const BreadcrumbContext =
-  React.createContext<BreadcrumbContextType>(defaultCallbacks);
+const BreadcrumbContext = React.createContext(defaultCallbacks);
 
 const byPathLength = (c1: CrumbWithId, c2: CrumbWithId) => {
   return c1.path.length - c2.path.length;
@@ -85,7 +87,7 @@ const BreadcrumbsProvider = ({ children }: { children: React.ReactNode }) => {
   const listenersRef = useRef<((crumbs: CrumbWithId[]) => void)[]>([]);
 
   const addCrumb = useCallback(
-    (path: string, title: string | React.ReactNode, hoverText?: string) => {
+    (path: string, title: React.ReactNode, hoverText?: string) => {
       // Generate a new crumb ID, as this is a new crumb
       const crumbId = Random.id();
       const crumbWithId = {
@@ -94,7 +96,11 @@ const BreadcrumbsProvider = ({ children }: { children: React.ReactNode }) => {
         title,
         hoverText,
       };
-      Logger.debug("Added crumb", { crumbId, title, path });
+      Logger.debug("Added crumb", {
+        crumbId,
+        title: loggableTitle(title),
+        path,
+      });
       crumbsRef.current = [...crumbsRef.current, crumbWithId];
       crumbsRef.current.sort(byPathLength);
       listenersRef.current.forEach((listener) => listener(crumbsRef.current));
@@ -117,7 +123,7 @@ const BreadcrumbsProvider = ({ children }: { children: React.ReactNode }) => {
 
     const prevCrumbs = crumbsRef.current;
     const beforeRemoved = prevCrumbs.slice(0, crumbIndex);
-    const afterRemoved = prevCrumbs.slice(crumbIndex + 1, prevCrumbs.length);
+    const afterRemoved = prevCrumbs.slice(crumbIndex + 1);
     crumbsRef.current = beforeRemoved.concat(afterRemoved);
     crumbsRef.current.sort(byPathLength);
     listenersRef.current.forEach((listener) => listener(crumbsRef.current));
@@ -127,10 +133,14 @@ const BreadcrumbsProvider = ({ children }: { children: React.ReactNode }) => {
     (
       crumbId: CrumbId,
       path: string,
-      title: string | React.ReactNode,
+      title: React.ReactNode,
       hoverText?: string,
     ) => {
-      Logger.debug("Updating crumb", { crumbId, title, path });
+      Logger.debug("Updating crumb", {
+        crumbId,
+        title: loggableTitle(title),
+        path,
+      });
       const prevCrumbs = crumbsRef.current;
       const crumbIndex = prevCrumbs.findIndex((c) => c.id === crumbId);
       const newCrumbWithId = {
@@ -141,7 +151,7 @@ const BreadcrumbsProvider = ({ children }: { children: React.ReactNode }) => {
       };
 
       const beforeUpdated = prevCrumbs.slice(0, crumbIndex);
-      const afterUpdated = prevCrumbs.slice(crumbIndex + 1, prevCrumbs.length);
+      const afterUpdated = prevCrumbs.slice(crumbIndex + 1);
       crumbsRef.current = beforeUpdated
         .concat([newCrumbWithId])
         .concat(afterUpdated);
@@ -178,14 +188,16 @@ const BreadcrumbsProvider = ({ children }: { children: React.ReactNode }) => {
   );
 
   return (
-    <BreadcrumbContext.Provider value={providerCallbacks}>
-      {children}
-    </BreadcrumbContext.Provider>
+    <BreadcrumbContext value={providerCallbacks}>{children}</BreadcrumbContext>
   );
 };
 
 function useBreadcrumb(crumb: Crumb): void {
-  Logger.debug("useBreadcrumb", crumb);
+  Logger.debug("useBreadcrumb", {
+    path: crumb.path,
+    title: loggableTitle(crumb.title),
+    hoverText: crumb.hoverText,
+  });
   const ctx = useContext<BreadcrumbContextType>(BreadcrumbContext);
   const crumbId = useRef<string | null>(null);
 
@@ -229,4 +241,4 @@ const useBreadcrumbItems = () => {
   return crumbs;
 };
 
-export { type Crumb, BreadcrumbsProvider, useBreadcrumb, useBreadcrumbItems };
+export { BreadcrumbsProvider, type Crumb, useBreadcrumb, useBreadcrumbItems };

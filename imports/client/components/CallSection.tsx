@@ -5,7 +5,6 @@ import { faCaretRight } from "@fortawesome/free-solid-svg-icons/faCaretRight";
 import { faMicrophoneSlash } from "@fortawesome/free-solid-svg-icons/faMicrophoneSlash";
 import { faVolumeMute } from "@fortawesome/free-solid-svg-icons/faVolumeMute";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import type { MouseEvent } from "react";
 import React, {
   useCallback,
   useEffect,
@@ -21,14 +20,18 @@ import Overlay from "react-bootstrap/Overlay";
 import OverlayTrigger from "react-bootstrap/OverlayTrigger";
 import Tooltip from "react-bootstrap/Tooltip";
 import { createPortal } from "react-dom";
+import { Trans, useTranslation } from "react-i18next";
 import styled from "styled-components";
 import Flags from "../../Flags";
 import MeteorUsers from "../../lib/models/MeteorUsers";
 import type { PeerType } from "../../lib/models/mediasoup/Peers";
 import mediasoupRemoteMutePeer from "../../methods/mediasoupRemoteMutePeer";
 import type { Action, CallState } from "../hooks/useCallState";
+import type { VoiceTranscriptionControls } from "../voice/useVoiceTranscription";
 import Avatar from "./Avatar";
 import Loading from "./Loading";
+import { PersonActions, SideBadge, useSideWords } from "./PersonActions";
+import { usePersonSide } from "./puzzleSides";
 import Spectrum from "./Spectrum";
 import {
   AVActions,
@@ -38,6 +41,11 @@ import {
   PeopleItemDiv,
   PeopleListDiv,
 } from "./styling/PeopleComponents";
+import {
+  SelfTranscribingBadge,
+  selfVoiceLine,
+  selfVoiceTopUpLine,
+} from "./VoiceTranscriptionBadge";
 
 const CallStateIcon = styled.span`
   font-size: 10px;
@@ -70,25 +78,6 @@ const DeafenedIcon = styled(CallStateIcon)`
   text-align: right;
   color: ${({ theme }) => theme.colors.mutedIconText};
   font-size: 9px;
-`;
-
-const PeerMuteButton = styled.div`
-  position: absolute;
-  inset: 0;
-  font-size: 24px;
-  width: 44px;
-  height: 44px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background-color: transparent;
-  color: transparent;
-
-  &:hover {
-    background-color: ${({ theme }) =>
-      theme.colors.remoteMuteButtonHoverBackground};
-    color: ${({ theme }) => theme.colors.remoteMuteButtonHoverText};
-  }
 `;
 
 // If we're waiting for a particular piece of server state for more than 1s,
@@ -126,24 +115,29 @@ const SelfBox = ({
   audioContext,
   stream,
   popperBoundaryRef,
+  voice,
 }: {
   muted: boolean;
   deafened: boolean;
   audioContext: AudioContext;
   stream: MediaStream;
   popperBoundaryRef: React.RefObject<HTMLElement | null>;
+  voice?: VoiceTranscriptionControls;
 }) => {
   const spectraDisabled = useTracker(() => Flags.active("disable.spectra"));
-  const { userId, name, discordAccount } = useTracker(() => {
+  const { userId, name, discordAccount, customAvatar } = useTracker(() => {
     const user = Meteor.user()!;
     return {
       userId: user._id,
       name: user.displayName,
       discordAccount: user.discordAccount,
+      customAvatar: user.customAvatar,
     };
   });
 
   const tooltipId = useId();
+
+  const { t } = useTranslation();
 
   return (
     <OverlayTrigger
@@ -162,12 +156,28 @@ const SelfBox = ({
       }}
       overlay={
         <Tooltip id={tooltipId}>
-          <div>You are in the call.</div>
+          <div>{t("audio.tooltip.inTheCall", "You are in the call.")}</div>
           {muted && (
-            <div>You are currently muted and will transmit no audio.</div>
+            <div>
+              {t(
+                "audio.tooltip.selfMuted",
+                "You are currently muted and will transmit no audio.",
+              )}
+            </div>
           )}
           {deafened && (
-            <div>You are currently deafened and will hear no audio.</div>
+            <div>
+              {t(
+                "audio.tooltip.selfDeafened",
+                "You are currently deafened and will hear no audio.",
+              )}
+            </div>
+          )}
+          {voice && selfVoiceLine(voice.status, t) && (
+            <div>{selfVoiceLine(voice.status, t)}</div>
+          )}
+          {voice && selfVoiceTopUpLine(voice.newWords, t) && (
+            <div>{selfVoiceTopUpLine(voice.newWords, t)}</div>
           )}
         </Tooltip>
       }
@@ -177,6 +187,7 @@ const SelfBox = ({
           _id={userId}
           displayName={name}
           discordAccount={discordAccount}
+          customAvatar={customAvatar}
           size={44}
           isSelf
         />
@@ -190,6 +201,13 @@ const SelfBox = ({
             <DeafenedIcon>
               <FontAwesomeIcon icon={faVolumeMute} />
             </DeafenedIcon>
+          )}
+          {voice && (
+            <SelfTranscribingBadge
+              status={voice.status}
+              onPause={voice.pauseForCall}
+              onResume={voice.resume}
+            />
           )}
           {!spectraDisabled && !muted && !deafened ? (
             <Spectrum
@@ -219,100 +237,126 @@ type PeerMuteConfirmModalHandle = {
   show: () => void;
 };
 
-const PeerMuteConfirmModal = React.forwardRef(
-  (
-    {
-      peerId,
-      name,
-      isLocallyMuted,
-      onLocalMuteToggle,
-    }: {
-      peerId: string;
-      name: string;
-      isLocallyMuted: boolean;
-      onLocalMuteToggle: () => void;
-    },
-    forwardedRef: React.Ref<PeerMuteConfirmModalHandle>,
-  ) => {
-    const [visible, setVisible] = useState(true);
-    const show = useCallback(() => setVisible(true), []);
-    const hide = useCallback(() => setVisible(false), []);
-    useImperativeHandle(forwardedRef, () => ({ show }), [show]);
+const PeerMuteConfirmModal = ({
+  peerId,
+  name,
+  isLocallyMuted,
+  onLocalMuteToggle,
+  ref,
+}: {
+  peerId: string;
+  name: string;
+  isLocallyMuted: boolean;
+  onLocalMuteToggle: () => void;
+  ref: React.Ref<PeerMuteConfirmModalHandle>;
+}) => {
+  const [visible, setVisible] = useState(true);
+  const show = useCallback(() => setVisible(true), []);
+  const hide = useCallback(() => setVisible(false), []);
+  useImperativeHandle(ref, () => ({ show }), [show]);
 
-    const [disabled, setDisabled] = useState(false);
-    const [error, setError] = useState<Error>();
-    const clearError = useCallback(() => setError(undefined), []);
+  const [disabled, setDisabled] = useState(false);
+  const [error, setError] = useState<Error>();
+  const clearError = useCallback(() => setError(undefined), []);
 
-    const mute = useCallback(() => {
-      mediasoupRemoteMutePeer.call({ peerId }, (err) => {
-        setDisabled(false);
-        if (err) {
-          setError(err);
-        } else {
-          hide();
-        }
-      });
-      setDisabled(true);
-    }, [peerId, hide]);
+  const mute = useCallback(() => {
+    mediasoupRemoteMutePeer.call({ peerId }, (err) => {
+      setDisabled(false);
+      if (err) {
+        setError(err);
+      } else {
+        hide();
+      }
+    });
+    setDisabled(true);
+  }, [peerId, hide]);
 
-    const handleLocalMuteToggle = useCallback(() => {
-      onLocalMuteToggle(); // Call the callback to update PeerBox's state and track.enabled
-      hide();
-    }, [onLocalMuteToggle, hide]);
+  const handleLocalMuteToggle = useCallback(() => {
+    onLocalMuteToggle(); // Call the callback to update PeerBox's state and track.enabled
+    hide();
+  }, [onLocalMuteToggle, hide]);
 
-    const modal = (
-      <Modal show={visible} onHide={hide}>
-        <Modal.Header closeButton>
-          <Modal.Title>Manage audio for {name}</Modal.Title>
-        </Modal.Header>
-        <Modal.Body>
-          <div>
-            <h4>Mute for me</h4>
-            <p>
-              Toggle hearing audio from {name}. This will not affect what others
+  const { t } = useTranslation();
+
+  const modal = (
+    <Modal show={visible} onHide={hide}>
+      <Modal.Header closeButton>
+        <Modal.Title>
+          {t("audio.peerMuteModal.title", "Manage audio for {{name}}", {
+            name,
+          })}
+        </Modal.Title>
+      </Modal.Header>
+      <Modal.Body>
+        <div>
+          <h4>{t("audio.peerMuteModal.muteForMe", "Mute for me")}</h4>
+          <p>
+            {t(
+              "audio.peerMuteModal.muteForMeHelp",
+              `Toggle hearing audio from {{name}}. This will not affect what others
               hear and you can (un)mute them here anytime. You will need to set
-              this each time you connect to a call.
-            </p>
-            <Button
-              variant={isLocallyMuted ? "primary" : "outline-primary"}
-              onClick={handleLocalMuteToggle}
-              className="mb-2"
-            >
-              {isLocallyMuted ? <>Unmute for me</> : <>Mute for me</>}
-            </Button>
-          </div>
-          <hr className="my-3" />
-          <div>
-            <h4>Mute for everyone</h4>
-            <p>
-              This will mute {name} for <strong>everyone</strong> on the call.
-              Use this only as a last resort if they are disruptive and cannot
-              mute themselves. Only they will be able to unmute themselves.
-            </p>
-
-            <p>Are you sure you want to mute {name}?</p>
-
-            {error && (
-              <Alert variant="danger" dismissible onClose={clearError}>
-                {error.message}
-              </Alert>
+              this each time you connect to a call.`,
+              { name },
             )}
-          </div>
-        </Modal.Body>
-        <Modal.Footer>
-          <Button variant="secondary" onClick={hide} disabled={disabled}>
-            Cancel
+          </p>
+          <Button
+            variant={isLocallyMuted ? "primary" : "outline-primary"}
+            onClick={handleLocalMuteToggle}
+            className="mb-2"
+          >
+            {isLocallyMuted
+              ? t("audio.peerMuteModal.unmuteForMe", "Unmute for me")
+              : t("audio.peerMuteModal.muteForMe", "Mute for me")}
           </Button>
-          <Button variant="danger" onClick={mute} disabled={disabled}>
-            Mute for everyone
-          </Button>
-        </Modal.Footer>
-      </Modal>
-    );
+        </div>
+        <hr className="my-3" />
+        <div>
+          <h4>
+            {t("audio.peerMuteModal.muteForEveryone", "Mute for everyone")}
+          </h4>
+          <p>
+            <Trans
+              i18nKey="audio.peerMuteModal.muteForEveryoneHelp"
+              t={t}
+              defaults={`This will mute {{name}} for <strong>everyone</strong>
+                  on the call. Use this only as a last resort if they are
+                  disruptive and cannot mute themselves. Only they will be able
+                  to unmute themselves.`}
+              values={{ name }}
+              components={{
+                strong: <strong />,
+              }}
+            />
+          </p>
 
-    return createPortal(modal, document.body);
-  },
-);
+          <p>
+            {t(
+              "audio.peerMuteModal.areYouSure",
+              "Are you sure you want to mute {{name}}?",
+              { name },
+            )}
+          </p>
+
+          {error && (
+            <Alert variant="danger" dismissible onClose={clearError}>
+              {error.message}
+            </Alert>
+          )}
+        </div>
+      </Modal.Body>
+      <Modal.Footer>
+        <Button variant="secondary" onClick={hide} disabled={disabled}>
+          {t("common.cancel", "Cancel")}
+        </Button>
+        <Button variant="danger" onClick={mute} disabled={disabled}>
+          {t("audio.peerMuteModal.muteForEveryone", "Mute for everyone")}
+        </Button>
+      </Modal.Footer>
+    </Modal>
+  );
+
+  return createPortal(modal, document.body);
+};
 
 const PeerBox = ({
   audioContext,
@@ -329,12 +373,13 @@ const PeerBox = ({
 }) => {
   const spectraDisabled = useTracker(() => Flags.active("disable.spectra"));
   const audioRef = React.createRef<HTMLAudioElement>();
-  const { userId, name, discordAccount } = useTracker(() => {
+  const { userId, name, discordAccount, customAvatar } = useTracker(() => {
     const user = MeteorUsers.findOne(peer.createdBy);
     return {
       userId: user?._id,
       name: user?.displayName,
       discordAccount: user?.discordAccount,
+      customAvatar: user?.customAvatar,
     };
   }, [peer.createdBy]);
   useEffect(() => {
@@ -349,19 +394,19 @@ const PeerBox = ({
 
   const [renderMuteModal, setRenderMuteModal] = useState(false);
   const muteModalRef = useRef<PeerMuteConfirmModalHandle>(null);
-  const showMuteModal = useCallback(
-    (e: MouseEvent) => {
-      e.preventDefault();
-      if (renderMuteModal && muteModalRef.current) {
-        muteModalRef.current.show();
-      } else {
-        setRenderMuteModal(true);
-      }
-    },
-    [renderMuteModal],
-  );
+  const showMuteModal = useCallback(() => {
+    if (renderMuteModal && muteModalRef.current) {
+      muteModalRef.current.show();
+    } else {
+      setRenderMuteModal(true);
+    }
+  }, [renderMuteModal]);
 
   const { muted, deafened } = peer;
+  const side = usePersonSide(peer.createdBy);
+  const sideWords = useSideWords();
+
+  const tooltipId = useId();
 
   const [isLocalMuted, setIsLocalMuted] = useState(false);
 
@@ -375,7 +420,7 @@ const PeerBox = ({
     }
   }, [isLocalMuted, audioRef, stream]);
 
-  const tooltipId = useId();
+  const { t } = useTranslation();
 
   return (
     <>
@@ -404,55 +449,81 @@ const PeerBox = ({
         }}
         overlay={
           <ChatterTooltip id={tooltipId}>
-            <div>{name}</div>
-            {muted && <div>Muted (no one can hear them)</div>}
-            {deafened && <div>Deafened (they can&apos;t hear anyone)</div>}
+            <div>
+              {name}
+              {side && `, ${sideWords(side)}`}
+            </div>
+            {muted && (
+              <div>
+                {t("audio.tooltip.otherMuted", "Muted (no one can hear them)")}
+              </div>
+            )}
+            {deafened && (
+              <div>
+                {t(
+                  "audio.tooltip.otherDeafened",
+                  "Deafened (they can't hear anyone)",
+                )}
+              </div>
+            )}
             {isLocalMuted && !muted && (
-              <div>Muted by you (others can hear them)</div>
+              <div>
+                {t(
+                  "audio.tooltip.localMuted",
+                  "Muted by you (others can hear them)",
+                )}
+              </div>
             )}
           </ChatterTooltip>
         }
       >
         <PeopleItemDiv>
-          <Avatar
-            _id={userId}
-            displayName={name}
-            discordAccount={discordAccount}
-            size={44}
-          />
-          <div>
-            {muted && (
-              <MutedIcon>
-                <FontAwesomeIcon icon={faMicrophoneSlash} />
-              </MutedIcon>
-            )}
-            {!muted && isLocalMuted && (
-              <MutedIcon $local>
-                <FontAwesomeIcon icon={faMicrophoneSlash} />
-              </MutedIcon>
-            )}
-            {deafened && (
-              <DeafenedIcon>
-                <FontAwesomeIcon icon={faVolumeMute} />
-              </DeafenedIcon>
-            )}
-            {!spectraDisabled &&
-            !muted &&
-            stream &&
-            stream.getTracks().length > 0 ? (
-              <Spectrum
-                width={44}
-                height={44}
-                audioContext={audioContext}
-                stream={stream}
-              />
-            ) : null}
-            {!muted && (
-              <PeerMuteButton onClick={showMuteModal}>
-                <FontAwesomeIcon icon={faMicrophoneSlash} />
-              </PeerMuteButton>
-            )}
-          </div>
+          <PersonActions
+            user={userId ?? peer.createdBy}
+            side={side}
+            audio={{
+              locallyMuted: isLocalMuted,
+              onToggleLocalMute: toggleLocalMute,
+              onMuteForEveryone: muted ? undefined : showMuteModal,
+            }}
+          >
+            <Avatar
+              _id={userId}
+              displayName={name}
+              discordAccount={discordAccount}
+              customAvatar={customAvatar}
+              size={44}
+            />
+            <div>
+              {muted && (
+                <MutedIcon>
+                  <FontAwesomeIcon icon={faMicrophoneSlash} />
+                </MutedIcon>
+              )}
+              {!muted && isLocalMuted && (
+                <MutedIcon $local>
+                  <FontAwesomeIcon icon={faMicrophoneSlash} />
+                </MutedIcon>
+              )}
+              {deafened && (
+                <DeafenedIcon>
+                  <FontAwesomeIcon icon={faVolumeMute} />
+                </DeafenedIcon>
+              )}
+              {!spectraDisabled &&
+              !muted &&
+              stream &&
+              stream.getTracks().length > 0 ? (
+                <Spectrum
+                  width={44}
+                  height={44}
+                  audioContext={audioContext}
+                  stream={stream}
+                />
+              ) : null}
+            </div>
+          </PersonActions>
+          {side && <SideBadge side={side} />}
           <audio autoPlay muted={selfDeafened || isLocalMuted} ref={audioRef} />
         </PeopleItemDiv>
       </OverlayTrigger>
@@ -469,6 +540,7 @@ const Callers = ({
   onToggleCallersExpanded,
   otherPeers,
   peerStreams,
+  voice,
 }: {
   muted: boolean;
   deafened: boolean;
@@ -478,36 +550,38 @@ const Callers = ({
   onToggleCallersExpanded: () => void;
   otherPeers: PeerType[];
   peerStreams: Map<string, MediaStream>;
+  voice?: VoiceTranscriptionControls;
 }) => {
   const callersHeaderIcon = callersExpanded ? faCaretDown : faCaretRight;
   const callerCount = otherPeers.length + 1; // +1 for self
   const chatterRef = useRef<HTMLDivElement>(null);
 
-  const peerBoxes = otherPeers
-    .map((peer) => {
-      const stream = peerStreams.get(peer._id);
-      return (
-        <PeerBox
-          key={peer._id}
-          selfDeafened={deafened}
-          audioContext={audioContext}
-          peer={peer}
-          popperBoundaryRef={chatterRef}
-          stream={stream}
-        />
-      );
-    })
-    .sort((a, b) => {
-      const aMuted = a.props.peer.muted ? 0 : 1;
-      const bMuted = b.props.peer.muted ? 0 : 1;
-      return aMuted > bMuted ? -1 : 1;
-    });
+  const { t } = useTranslation();
+
+  // Unmuted callers first; each group keeps its subscription order
+  const sortedPeers = otherPeers.toSorted(
+    (a, b) => Number(a.muted) - Number(b.muted),
+  );
+
+  const peerBoxes = sortedPeers.map((peer) => {
+    const stream = peerStreams.get(peer._id);
+    return (
+      <PeerBox
+        key={peer._id}
+        selfDeafened={deafened}
+        audioContext={audioContext}
+        peer={peer}
+        popperBoundaryRef={chatterRef}
+        stream={stream}
+      />
+    );
+  });
 
   return (
     <ChatterSubsection ref={chatterRef}>
       <ChatterSubsectionHeader onClick={onToggleCallersExpanded}>
-        <FontAwesomeIcon fixedWidth icon={callersHeaderIcon} />
-        {`${callerCount} caller${callerCount !== 1 ? "s" : ""}`}
+        <FontAwesomeIcon icon={callersHeaderIcon} />
+        {`${callerCount} ${t("audio.caller", { count: callerCount })}`}
       </ChatterSubsectionHeader>
       <PeopleListDiv $collapsed={!callersExpanded}>
         <SelfBox
@@ -516,6 +590,7 @@ const Callers = ({
           audioContext={audioContext}
           stream={localStream}
           popperBoundaryRef={chatterRef}
+          voice={voice}
         />
         {peerBoxes}
       </PeopleListDiv>
@@ -532,6 +607,7 @@ const CallSection = ({
   onToggleCallersExpanded,
   callState,
   callDispatch,
+  voice,
 }: {
   muted: boolean;
   deafened: boolean;
@@ -541,6 +617,7 @@ const CallSection = ({
   onToggleCallersExpanded: () => void;
   callState: CallState;
   callDispatch: React.Dispatch<Action>;
+  voice?: VoiceTranscriptionControls;
 }) => {
   const onToggleMute = useCallback(() => {
     callDispatch({ type: "toggle-mute" });
@@ -566,6 +643,8 @@ const CallSection = ({
   const [showMutedBy, setShowMutedBy] = useState<
     "hidden" | "show" | "dismissing"
   >("hidden");
+
+  const { t } = useTranslation();
 
   useEffect(() => {
     if (mutedBy !== undefined && showMutedBy === "hidden") {
@@ -616,7 +695,9 @@ const CallSection = ({
               size="sm"
               onClick={onToggleMute}
             >
-              {muted ? "Un\u00ADmute" : "Mute self"}
+              {muted
+                ? t("audio.unmute", "Un\u00ADmute")
+                : t("audio.muteSelf", "Mute self")}
             </AVButton>
             {Meteor.isDevelopment && (
               <AVButton
@@ -624,13 +705,15 @@ const CallSection = ({
                 size="sm"
                 onClick={onToggleDeafen}
               >
-                {deafened ? "Un\u00ADdeafen" : "Deafen self"}
+                {deafened
+                  ? t("audio.undeafen", "Un\u00ADdeafen")
+                  : t("audio.deafenSelf", "Deafen self")}
               </AVButton>
             )}
           </>
         )}
         <AVButton variant="danger" size="sm" onClick={onLeaveCall}>
-          Leave call
+          {t("audio.leave", "Leave call")}
         </AVButton>
       </AVActions>
       {joiningCallAlert}
@@ -645,10 +728,14 @@ const CallSection = ({
       >
         <Tooltip id={`${idPrefix}-muted-on-join-notification`}>
           <div>
-            We&apos;ve left your mic muted for now given the number of people on
-            the call. You can unmute yourself at any time.
+            {t(
+              "audio.mutedOnJoin",
+              "We've left your mic muted for now given the number of people on the call. You can unmute yourself at any time.",
+            )}
           </div>
-          <Button onClick={onDismissPeerStateNotification}>Got it</Button>
+          <Button onClick={onDismissPeerStateNotification}>
+            {t("common.gotIt", "Got it")}
+          </Button>
         </Tooltip>
       </Overlay>
       <Overlay
@@ -659,12 +746,18 @@ const CallSection = ({
       >
         <Tooltip id={`${idPrefix}-remote-muted-notification`}>
           <div>
-            You were muted by {mutedBy ?? "someone else"}. This usually happens
+            {t(
+              "audio.mutedBySomeone",
+              `You were muted by {{mutedBy}}. This usually happens
             when it seemed like you had stepped away from your computer without
             muting yourself, but your microphone was still on. You can unmute
-            yourself at any time.
+            yourself at any time.`,
+              { mutedBy: mutedBy ?? "someone else" },
+            )}
           </div>
-          <Button onClick={onDismissRemoteMuted}>Got it</Button>
+          <Button onClick={onDismissRemoteMuted}>
+            {t("common.gotIt", "Got it")}
+          </Button>
         </Tooltip>
       </Overlay>
       {!joiningCallAlert && (
@@ -677,6 +770,7 @@ const CallSection = ({
           onToggleCallersExpanded={onToggleCallersExpanded}
           otherPeers={callState.otherPeers}
           peerStreams={callState.peerStreams}
+          voice={voice}
         />
       )}
     </>

@@ -1,6 +1,7 @@
 import { Meteor } from "meteor/meteor";
 import { useTracker } from "meteor/react-meteor-data";
 import { faBullhorn } from "@fortawesome/free-solid-svg-icons/faBullhorn";
+import { faDiagramProject } from "@fortawesome/free-solid-svg-icons/faDiagramProject";
 import { faDisplay } from "@fortawesome/free-solid-svg-icons/faDisplay";
 import { faEllipsisH } from "@fortawesome/free-solid-svg-icons/faEllipsisH";
 import { faExternalLinkAlt } from "@fortawesome/free-solid-svg-icons/faExternalLinkAlt";
@@ -10,11 +11,16 @@ import { faTags } from "@fortawesome/free-solid-svg-icons/faTags";
 import { faUsers } from "@fortawesome/free-solid-svg-icons/faUsers";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import Nav from "react-bootstrap/Nav";
-import { NavLink, useParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { NavLink, useParams } from "react-router";
 import styled, { css } from "styled-components";
+import Flags from "../../Flags";
+import Documents from "../../lib/models/Documents";
 import Hunts from "../../lib/models/Hunts";
+import Settings from "../../lib/models/Settings";
 import { userMayWritePuzzlesForHunt } from "../../lib/permission_stubs";
-import type { Theme } from "../theme";
+import boardForHunt from "../../lib/publications/boardForHunt";
+import useTypedSubscribe from "../hooks/useTypedSubscribe";
 import { mediaBreakpointDown } from "./styling/responsive";
 
 const JRLinkList = styled(Nav)`
@@ -36,7 +42,7 @@ const JRLinkList = styled(Nav)`
   )}
 `;
 
-const StyledPuzzleListLinkAnchor = styled(NavLink)<{ theme: Theme }>`
+const StyledPuzzleListLinkAnchor = styled(NavLink)`
   display: flex;
   align-items: center;
   justify-content: center;
@@ -49,6 +55,7 @@ const StyledPuzzleListLinkAnchor = styled(NavLink)<{ theme: Theme }>`
   &:hover {
     color: ${({ theme }) => theme.colors.text};
     text-decoration: none;
+    opacity: 0.8;
   }
 
   ${mediaBreakpointDown(
@@ -146,76 +153,144 @@ const HuntNav = () => {
       canUpdate: userMayWritePuzzlesForHunt(Meteor.user(), hunt),
     };
   }, [hunt]);
+  const { t } = useTranslation();
+  useTypedSubscribe(boardForHunt, { huntId });
+  // Members see the link once the hunt has a board; operators also see it
+  // before then, so they can create one.
+  const showBoard = useTracker(
+    () =>
+      !Flags.active("disable.board") &&
+      (!!Documents.findOne({
+        hunt: huntId,
+        provider: "board",
+        puzzle: { $exists: false },
+      }) ||
+        (canUpdate && !!Settings.findOne({ name: "board.service" }))),
+    [canUpdate, huntId],
+  );
+  const notesDisabled = useTracker(
+    () => Flags.active("disable.puzzle_notes"),
+    [],
+  );
+
   if (huntId && hunt) {
-    const huntLink = (hunt.archivedHuntUrl ?? hunt.homepageUrl) && (
+    // Once a hunt is archived its site often moves, so prefer the archive URL
+    const huntUrl = hunt.archivedHuntUrl ?? hunt.homepageUrl;
+    const huntLink = huntUrl && (
       <HuntLinkAnchor
-        to={hunt.archivedHuntUrl ?? hunt.homepageUrl}
+        to={huntUrl}
         target="_blank"
         rel="noopener noreferrer"
-        title="Open the hunt homepage"
+        title={
+          hunt.archivedHuntUrl
+            ? t("navigation.huntArchiveLinkTitle", "Open the hunt archive")
+            : t("navigation.huntLinkTitle", "Open the hunt homepage")
+        }
       >
         <MenuIcon icon={faMap} />
-        <StyledPuzzleListLinkLabel>Hunt</StyledPuzzleListLinkLabel>
+        <StyledPuzzleListLinkLabel>
+          {t("navigation.huntLinkText", "Hunt")}
+        </StyledPuzzleListLinkLabel>
       </HuntLinkAnchor>
     );
+    // A hunt can add one link of its own, shown embedded in Jolly Roger or
+    // opened in a new tab.
+    let customLink = null;
+    if (hunt.customLinkName && hunt.customLinkUrl) {
+      customLink = hunt.customLinkEmbed ? (
+        <StyledPuzzleListLinkAnchor
+          to={`/hunts/${huntId}/custom-link`}
+          title={hunt.customLinkName}
+        >
+          <MenuIcon icon={faDisplay} />
+          <StyledPuzzleListLinkLabel>
+            {hunt.customLinkName}
+          </StyledPuzzleListLinkLabel>
+        </StyledPuzzleListLinkAnchor>
+      ) : (
+        <StyledPuzzleListLinkAnchor
+          to={hunt.customLinkUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={hunt.customLinkName}
+        >
+          <MenuIcon icon={faExternalLinkAlt} />
+          <StyledPuzzleListLinkLabel>
+            {hunt.customLinkName}
+          </StyledPuzzleListLinkLabel>
+        </StyledPuzzleListLinkAnchor>
+      );
+    }
+
     return (
       <JRLinkList>
         <StyledPuzzleListLinkAnchor
           to={`/hunts/${huntId}/announcements`}
-          title="Announcements"
+          title={t("announcements.navTitle", "Announcements")}
         >
           <MenuIcon icon={faBullhorn} />
-          <StyledPuzzleListLinkLabel>Announcements</StyledPuzzleListLinkLabel>
+          <StyledPuzzleListLinkLabel>
+            {t("announcements.navTitle", "Announcements")}
+          </StyledPuzzleListLinkLabel>
         </StyledPuzzleListLinkAnchor>
-        {hunt.customLinkName ? (
-          <StyledPuzzleListLinkAnchor
-            to={
-              hunt.customLinkEmbed
-                ? `/hunts/${huntId}/custom-link`
-                : hunt.customLinkUrl!
-            }
-            title={hunt.customLinkName}
-            target={hunt.customLinkEmbed ? undefined : "_blank"}
-            rel={hunt.customLinkEmbed ? undefined : "noopener noreferrer"}
-          >
-            <MenuIcon
-              icon={hunt.customLinkEmbed ? faDisplay : faExternalLinkAlt}
-            />
-            <StyledPuzzleListLinkLabel>
-              {hunt.customLinkName}
-            </StyledPuzzleListLinkLabel>
-          </StyledPuzzleListLinkAnchor>
-        ) : null}
+        {customLink}
 
         <StyledPuzzleListLinkAnchor
           to={`/hunts/${huntId}/hunters`}
-          title="Hunters"
+          title={t("hunterList.navTitle", "Hunters")}
         >
           <MenuIcon icon={faUsers} />
-          <StyledPuzzleListLinkLabel>Hunters</StyledPuzzleListLinkLabel>
+          <StyledPuzzleListLinkLabel>
+            {t("hunterList.navTitle", "Hunters")}
+          </StyledPuzzleListLinkLabel>
         </StyledPuzzleListLinkAnchor>
 
-        {/* Show firehose and tag manager links only to operators */}
-        {canUpdate && (
+        {showBoard && (
+          <StyledPuzzleListLinkAnchor
+            to={`/hunts/${huntId}/board`}
+            title={t("board.title", "Board")}
+          >
+            <MenuIcon icon={faDiagramProject} />
+            <StyledPuzzleListLinkLabel>
+              {t("board.title", "Board")}
+            </StyledPuzzleListLinkLabel>
+          </StyledPuzzleListLinkAnchor>
+        )}
+
+        {/* Notes and the tag manager are operator tools. The guess queue and
+            firehose are linked from the More page instead of the bar. */}
+        {canUpdate && !notesDisabled && (
           <StyledPuzzleListLinkAnchor
             to={`/hunts/${huntId}/notes`}
-            title="Notes"
+            title={t("notes.navTitle", "Notes")}
           >
             <MenuIcon icon={faNoteSticky} />
-            <StyledPuzzleListLinkLabel>Notes</StyledPuzzleListLinkLabel>
+            <StyledPuzzleListLinkLabel>
+              {t("notes.navTitle", "Notes")}
+            </StyledPuzzleListLinkLabel>
           </StyledPuzzleListLinkAnchor>
         )}
         {canUpdate && (
-          <StyledPuzzleListLinkAnchor to={`/hunts/${huntId}/tags`} title="Tags">
+          <StyledPuzzleListLinkAnchor
+            to={`/hunts/${huntId}/tags`}
+            title={t("tags.navTitle", "Tags")}
+          >
             <MenuIcon icon={faTags} />
-            <StyledPuzzleListLinkLabel>Tags</StyledPuzzleListLinkLabel>
+            <StyledPuzzleListLinkLabel>
+              {t("tags.navTitle", "Tags")}
+            </StyledPuzzleListLinkLabel>
           </StyledPuzzleListLinkAnchor>
         )}
         {huntLink}
 
-        <StyledPuzzleListLinkAnchor to={`/hunts/${huntId}/more`} title="More">
+        <StyledPuzzleListLinkAnchor
+          to={`/hunts/${huntId}/more`}
+          title={t("more.navTitle", "More")}
+        >
           <MenuIcon icon={faEllipsisH} />
-          <StyledPuzzleListLinkLabel>More</StyledPuzzleListLinkLabel>
+          <StyledPuzzleListLinkLabel>
+            {t("more.navTitle", "More")}
+          </StyledPuzzleListLinkLabel>
         </StyledPuzzleListLinkAnchor>
       </JRLinkList>
     );

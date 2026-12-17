@@ -2,7 +2,7 @@ import { useTracker } from "meteor/react-meteor-data";
 import { faInfo } from "@fortawesome/free-solid-svg-icons/faInfo";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import type React from "react";
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState } from "react";
 import Alert from "react-bootstrap/Alert";
 import Button from "react-bootstrap/Button";
 import Col from "react-bootstrap/Col";
@@ -18,15 +18,19 @@ import FormText from "react-bootstrap/FormText";
 import Modal from "react-bootstrap/Modal";
 import Row from "react-bootstrap/Row";
 import { createPortal } from "react-dom";
-import { useNavigate, useParams } from "react-router-dom";
-import type { ActionMeta } from "react-select";
+import { Trans, useTranslation } from "react-i18next";
+import { useNavigate, useParams } from "react-router";
+import type { MultiValue } from "react-select";
 import Select from "react-select";
+import { useTheme } from "styled-components";
+import { DEFAULT_HUNT_TAGS, parseInitialTags } from "../../lib/defaultHuntTags";
 import DiscordCache from "../../lib/models/DiscordCache";
 import type {
   EditableHuntType,
+  HuntDefaultRole,
   SavedDiscordObjectType,
 } from "../../lib/models/Hunts";
-import Hunts from "../../lib/models/Hunts";
+import Hunts, { HUNT_DEFAULT_ROLES } from "../../lib/models/Hunts";
 import Settings from "../../lib/models/Settings";
 import discordChannelsForConfiguredGuild from "../../lib/publications/discordChannelsForConfiguredGuild";
 import discordRolesForConfiguredGuild from "../../lib/publications/discordRolesForConfiguredGuild";
@@ -45,9 +49,7 @@ enum SubmitState {
   FAILED = "failed",
 }
 
-const huntRolesList = ["operator"];
-
-type RoleSelectOption = { value: string; label: string };
+type RoleSelectOption = { value: HuntDefaultRole; label: string };
 
 const splitLists = function (lists: string): string[] {
   const strippedLists = lists.trim();
@@ -57,6 +59,9 @@ const splitLists = function (lists: string): string[] {
 
   return strippedLists.split(/[, ]+/);
 };
+
+const emptyToUndefined = (value: string): string | undefined =>
+  value === "" ? undefined : value;
 
 interface DiscordSelectorParams {
   disable: boolean;
@@ -76,6 +81,8 @@ const DiscordSelector = ({
   loading,
   options,
 }: DiscordSelectorProps) => {
+  const { t } = useTranslation();
+
   const onValueChanged: NonNullable<FormControlProps["onChange"]> = useCallback(
     (e) => {
       if (e.currentTarget.value === "empty") {
@@ -95,25 +102,21 @@ const DiscordSelector = ({
   const formOptions = useCallback((): SavedDiscordObjectType[] => {
     // List of the options.  Be sure to include the saved option if it's (for
     // some reason) not present in the channel list.
-    const noneOption = {
+    const noneOption: SavedDiscordObjectType = {
       id: "empty",
       name: "disabled",
-    } as SavedDiscordObjectType;
+    };
 
-    if (value) {
-      if (
-        !options.find((opt) => {
-          return opt.id === value.id;
-        })
-      ) {
-        return [noneOption, value, ...options];
-      }
+    if (value && !options.some((opt) => opt.id === value.id)) {
+      return [noneOption, value, ...options];
     }
     return [noneOption, ...options];
   }, [value, options]);
 
   if (loading) {
-    return <div>Loading discord resources...</div>;
+    return (
+      <div>{t("huntEdit.loadingDiscord", "Loading discord resources")}...</div>
+    );
   } else {
     return (
       <FormControl
@@ -203,8 +206,13 @@ const HuntEditPage = () => {
     [huntId],
   );
 
+  const { t } = useTranslation();
+  const theme = useTheme();
+
   useBreadcrumb({
-    title: huntId ? "Edit Hunt" : "Create Hunt",
+    title: huntId
+      ? t("huntEdit.title.edit", "Edit Hunt")
+      : t("huntEdit.title.new", "Create Hunt"),
     path: `/hunts/${huntId ? `${huntId}/edit` : "new"}`,
   });
 
@@ -214,93 +222,78 @@ const HuntEditPage = () => {
     return setting?.value.guild.id;
   }, []);
 
-  const defaultHuntTags = useTracker(() => {
-    const settings = Settings.findOne({ name: "server.settings" });
-    return (
-      settings?.value.defaultHuntTags ??
-      "is:meta, is:metameta, is:runaround, priority:high, priority:low, group:events, needs:extraction, needs:onsite"
-    );
+  // New hunts start with the admin-configured default tags, falling back to
+  // the built-in list. Until the field is edited we send nothing and let the
+  // server apply the same default, so the two can't disagree.
+  useTypedSubscribe(huntId ? undefined : settingsByName, {
+    name: "server.settings",
+  });
+  const defaultInitialTags = useTracker(() => {
+    const setting = Settings.findOne({ name: "server.settings" });
+    return setting?.value.defaultHuntTags ?? DEFAULT_HUNT_TAGS.join(", ");
   }, []);
 
   const navigate = useNavigate();
 
   const footer = useRef<HTMLDivElement>(null);
 
-  const [submitState, setSubmitState] = useState<SubmitState>(SubmitState.IDLE);
-  const [errorMessage, setErrorMessage] = useState<string>("");
+  const [submitState, setSubmitState] = useState(SubmitState.IDLE);
+  const [errorMessage, setErrorMessage] = useState("");
 
-  const [name, setName] = useState<string>(hunt?.name ?? "");
-  const [initialTags, setInitialTags] = useState<string>(defaultHuntTags);
-  const [mailingLists, setMailingLists] = useState<string>(
+  const [name, setName] = useState(hunt?.name ?? "");
+  const [initialTags, setInitialTags] = useState<string | undefined>(undefined);
+  const [mailingLists, setMailingLists] = useState(
     hunt?.mailingLists.join(", ") ?? "",
   );
-  const [moreInfo, setMoreInfo] = useState<string>(hunt?.moreInfo ?? "");
-
-  const [defaultRoles, setDefaultRoles] = useState<string[]>(
+  const [signupMessage, setSignupMessage] = useState(hunt?.signupMessage ?? "");
+  const [moreInfo, setMoreInfo] = useState(hunt?.moreInfo ?? "");
+  const [defaultRoles, setDefaultRoles] = useState<HuntDefaultRole[]>(
     hunt?.defaultRoles ?? [],
   );
-
-  const [signupMessage, setSignupMessage] = useState<string>(
-    hunt?.signupMessage ?? "",
-  );
-  const [openSignups, setOpenSignups] = useState<boolean>(
-    hunt?.openSignups ?? false,
-  );
-  const [hasGuessQueue, setHasGuessQueue] = useState<boolean>(
+  const [openSignups, setOpenSignups] = useState(hunt?.openSignups ?? false);
+  const [hasGuessQueue, setHasGuessQueue] = useState(
     hunt?.hasGuessQueue ?? true,
   );
-  const [isArchived, setIsArchived] = useState<boolean>(
-    hunt?.isArchived ?? false,
+  const [allowUnlockablePuzzles, setAllowUnlockablePuzzles] = useState(
+    hunt?.allowUnlockablePuzzles ?? false,
   );
-  const [allowPuzzleEmbed, setAllowPuzzleEmbed] = useState<boolean>(
-    hunt?.allowPuzzleEmbed ?? true,
+  const [allowVoiceDingwords, setAllowVoiceDingwords] = useState(
+    hunt?.allowVoiceDingwords ?? false,
   );
-  const [termsOfUse, setTermsOfUse] = useState<string>(hunt?.termsOfUse ?? "");
-  const [showTermsOfUsePreview, setShowTermsOfUsePreview] =
-    useState<boolean>(false);
+  const [termsOfUse, setTermsOfUse] = useState(hunt?.termsOfUse ?? "");
+  const [showTermsOfUsePreview, setShowTermsOfUsePreview] = useState(false);
   const toggleShowTermsOfUsePreview = useCallback(
     () => setShowTermsOfUsePreview((prev) => !prev),
     [],
   );
-  const [homepageUrl, setHomepageUrl] = useState<string>(
-    hunt?.homepageUrl ?? "",
-  );
-  const [archivedHuntUrl, setArchivedHuntUrl] = useState<string>(
+  const [homepageUrl, setHomepageUrl] = useState(hunt?.homepageUrl ?? "");
+  const [isArchived, setIsArchived] = useState(hunt?.isArchived ?? false);
+  const [archivedHuntUrl, setArchivedHuntUrl] = useState(
     hunt?.archivedHuntUrl ?? "",
   );
-  const [originalHuntUrlRegex, setOriginalHuntUrlRegex] = useState<string>(
-    hunt?.originalHuntUrlRegex ?? "",
-  );
-  const [submitTemplate, setSubmitTemplate] = useState<string>(
+  const [submitTemplate, setSubmitTemplate] = useState(
     hunt?.submitTemplate ?? "",
   );
-  const [puzzleCreationDiscordChannel, setPuzzleCreationDiscordChannel] =
-    useState<SavedDiscordObjectType | undefined>(
-      hunt?.puzzleCreationDiscordChannel,
-    );
-  const [announcementDiscordChannel, setAnnouncementDiscordChannel] = useState<
-    SavedDiscordObjectType | undefined
-  >(hunt?.announcementDiscordChannel);
-  const [puzzleHooksDiscordChannel, setPuzzleHooksDiscordChannel] = useState<
-    SavedDiscordObjectType | undefined
-  >(hunt?.puzzleHooksDiscordChannel);
-  const [firehoseDiscordChannel, setFirehoseDiscordChannel] = useState<
-    SavedDiscordObjectType | undefined
-  >(hunt?.firehoseDiscordChannel);
-  const [memberDiscordRole, setMemberDiscordRole] = useState<
-    SavedDiscordObjectType | undefined
-  >(hunt?.memberDiscordRole);
-  const [customLinkUrl, setCustomLinkUrl] = useState<string>(
-    hunt?.customLinkUrl ?? "",
-  );
-  const [customLinkName, setCustomLinkName] = useState<string>(
+  const [customLinkName, setCustomLinkName] = useState(
     hunt?.customLinkName ?? "",
   );
-  const [customLinkEmbed, setCustomLinkEmbed] = useState<boolean>(
+  const [customLinkUrl, setCustomLinkUrl] = useState(hunt?.customLinkUrl ?? "");
+  const [customLinkEmbed, setCustomLinkEmbed] = useState(
     hunt?.customLinkEmbed ?? false,
   );
-  const [allowUnlockablePuzzles, setAllowUnlockablePuzzles] = useState<boolean>(
-    hunt?.allowUnlockablePuzzles ?? false,
+  const [announcementDiscordChannel, setAnnouncementDiscordChannel] = useState(
+    hunt?.announcementDiscordChannel,
+  );
+  const [puzzleCreationDiscordChannel, setPuzzleCreationDiscordChannel] =
+    useState(hunt?.puzzleCreationDiscordChannel);
+  const [puzzleHooksDiscordChannel, setPuzzleHooksDiscordChannel] = useState(
+    hunt?.puzzleHooksDiscordChannel,
+  );
+  const [firehoseDiscordChannel, setFirehoseDiscordChannel] = useState(
+    hunt?.firehoseDiscordChannel,
+  );
+  const [memberDiscordRole, setMemberDiscordRole] = useState(
+    hunt?.memberDiscordRole,
   );
 
   const onNameChanged = useCallback<NonNullable<FormControlProps["onChange"]>>(
@@ -310,41 +303,17 @@ const HuntEditPage = () => {
     [],
   );
 
-  const onTagsChanged = useCallback<NonNullable<FormControlProps["onChange"]>>(
-    (e) => {
-      setInitialTags(e.currentTarget.value);
-    },
-    [],
-  );
+  const onInitialTagsChanged = useCallback<
+    NonNullable<FormControlProps["onChange"]>
+  >((e) => {
+    setInitialTags(e.currentTarget.value);
+  }, []);
 
   const onMailingListsChanged = useCallback<
     NonNullable<FormControlProps["onChange"]>
   >((e) => {
     setMailingLists(e.currentTarget.value);
   }, []);
-
-  const onDefaultRolesChanged = useCallback(
-    (
-      value: readonly RoleSelectOption[],
-      action: ActionMeta<RoleSelectOption>,
-    ) => {
-      let newRoles = [];
-      switch (action.action) {
-        case "clear":
-        case "deselect-option":
-        case "remove-value":
-        case "create-option":
-        case "pop-value":
-        case "select-option":
-          newRoles = value.map((v) => v.value);
-          break;
-        default:
-          return;
-      }
-      setDefaultRoles(newRoles);
-    },
-    [],
-  );
 
   const onSignupMessageChanged = useCallback<
     NonNullable<FormControlProps["onChange"]>
@@ -357,6 +326,13 @@ const HuntEditPage = () => {
   >((e) => {
     setMoreInfo(e.currentTarget.value);
   }, []);
+
+  const onDefaultRolesChanged = useCallback(
+    (value: MultiValue<RoleSelectOption>) => {
+      setDefaultRoles(value.map((v) => v.value));
+    },
+    [],
+  );
 
   const onOpenSignupsChanged = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -372,16 +348,16 @@ const HuntEditPage = () => {
     [],
   );
 
-  const onIsArchivedChanged = useCallback(
+  const onAllowUnlockablePuzzlesChanged = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
-      setIsArchived(e.currentTarget.checked);
+      setAllowUnlockablePuzzles(e.currentTarget.checked);
     },
     [],
   );
 
-  const onAllowEmbedChanged = useCallback(
+  const onAllowVoiceDingwordsChanged = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
-      setAllowPuzzleEmbed(e.currentTarget.checked);
+      setAllowVoiceDingwords(e.currentTarget.checked);
     },
     [],
   );
@@ -398,16 +374,17 @@ const HuntEditPage = () => {
     setHomepageUrl(e.currentTarget.value);
   }, []);
 
+  const onIsArchivedChanged = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      setIsArchived(e.currentTarget.checked);
+    },
+    [],
+  );
+
   const onArchivedHuntUrlChanged = useCallback<
     NonNullable<FormControlProps["onChange"]>
   >((e) => {
     setArchivedHuntUrl(e.currentTarget.value);
-  }, []);
-
-  const onOriginalHuntUrlRegexChanged = useCallback<
-    NonNullable<FormControlProps["onChange"]>
-  >((e) => {
-    setOriginalHuntUrlRegex(e.currentTarget.value);
   }, []);
 
   const onSubmitTemplateChanged = useCallback<
@@ -416,15 +393,35 @@ const HuntEditPage = () => {
     setSubmitTemplate(e.currentTarget.value);
   }, []);
 
-  const onPuzzleCreationDiscordChannelChanged = useCallback(
-    (next: SavedDiscordObjectType | undefined) => {
-      setPuzzleCreationDiscordChannel(next);
+  const onCustomLinkNameChanged = useCallback<
+    NonNullable<FormControlProps["onChange"]>
+  >((e) => {
+    setCustomLinkName(e.currentTarget.value);
+  }, []);
+
+  const onCustomLinkUrlChanged = useCallback<
+    NonNullable<FormControlProps["onChange"]>
+  >((e) => {
+    setCustomLinkUrl(e.currentTarget.value);
+  }, []);
+
+  const onCustomLinkEmbedChanged = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      setCustomLinkEmbed(e.currentTarget.checked);
     },
     [],
   );
+
   const onAnnnouncementDiscordChannelChanged = useCallback(
     (next: SavedDiscordObjectType | undefined) => {
       setAnnouncementDiscordChannel(next);
+    },
+    [],
+  );
+
+  const onPuzzleCreationDiscordChannelChanged = useCallback(
+    (next: SavedDiscordObjectType | undefined) => {
+      setPuzzleCreationDiscordChannel(next);
     },
     [],
   );
@@ -450,39 +447,6 @@ const HuntEditPage = () => {
     [],
   );
 
-  const onCustomLinkUrlChanged = useCallback<
-    NonNullable<FormControlProps["onChange"]>
-  >((e) => {
-    setCustomLinkUrl(
-      e.currentTarget.value.trim().length > 0
-        ? e.currentTarget.value.trim()
-        : undefined,
-    );
-  }, []);
-
-  const onCustomLinkNameChanged = useCallback<
-    NonNullable<FormControlProps["onChange"]>
-  >((e) => {
-    setCustomLinkName(
-      e.currentTarget.value.trim().length > 0
-        ? e.currentTarget.value.trim()
-        : undefined,
-    );
-  }, []);
-
-  const onCustomLinkEmbedChanged = useCallback<
-    NonNullable<FormControlProps["onChange"]>
-  >((e) => {
-    setCustomLinkEmbed(e.currentTarget.checked);
-  }, []);
-
-  const onAllowUnlockablePuzzlesChanged = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      setAllowUnlockablePuzzles(e.currentTarget.checked);
-    },
-    [],
-  );
-
   const onFormCallback = useCallback(
     (error?: Error, newHuntId?: string) => {
       if (error) {
@@ -495,7 +459,7 @@ const HuntEditPage = () => {
         // If there's a result, that means we created a new hunt - redirect to it.
         // Otherwise stay on this page and let people navigate themselves
         if (newHuntId) {
-          navigate(`/hunts/${newHuntId}`);
+          void navigate(`/hunts/${newHuntId}`);
         }
       }
 
@@ -510,72 +474,73 @@ const HuntEditPage = () => {
   const onFormSubmit = useCallback<NonNullable<FormProps["onSubmit"]>>(
     (e) => {
       e.preventDefault();
-
       setSubmitState(SubmitState.SUBMITTING);
       const state: EditableHuntType = {
         name,
         mailingLists: splitLists(mailingLists),
-        signupMessage: signupMessage === "" ? undefined : signupMessage,
+        signupMessage: emptyToUndefined(signupMessage),
+        moreInfo: emptyToUndefined(moreInfo),
         openSignups,
         hasGuessQueue,
-        termsOfUse: termsOfUse === "" ? undefined : termsOfUse,
-        homepageUrl: homepageUrl === "" ? undefined : homepageUrl,
-        submitTemplate: submitTemplate === "" ? undefined : submitTemplate,
-        puzzleCreationDiscordChannel,
+        defaultRoles,
+        allowUnlockablePuzzles,
+        allowVoiceDingwords,
+        termsOfUse: emptyToUndefined(termsOfUse),
+        homepageUrl: emptyToUndefined(homepageUrl),
+        isArchived,
+        archivedHuntUrl: emptyToUndefined(archivedHuntUrl),
+        submitTemplate: emptyToUndefined(submitTemplate),
+        customLinkName: emptyToUndefined(customLinkName),
+        customLinkUrl: emptyToUndefined(customLinkUrl),
+        customLinkEmbed,
         announcementDiscordChannel,
+        puzzleCreationDiscordChannel,
         puzzleHooksDiscordChannel,
         firehoseDiscordChannel,
         memberDiscordRole,
-        isArchived,
-        allowPuzzleEmbed,
-        defaultRoles,
-        moreInfo: moreInfo === "" ? undefined : moreInfo,
-        archivedHuntUrl: archivedHuntUrl === "" ? undefined : archivedHuntUrl,
-        originalHuntUrlRegex:
-          originalHuntUrlRegex === "" ? undefined : originalHuntUrlRegex,
-        customLinkUrl: customLinkUrl === "" ? undefined : customLinkUrl,
-        customLinkName: customLinkName === "" ? undefined : customLinkName,
-        customLinkEmbed,
-        allowUnlockablePuzzles,
       };
 
       if (huntId) {
         updateHunt.call({ huntId, value: state }, onFormCallback);
       } else {
-        const createPayload = {
-          ...state,
-          initialTags,
-        };
-        createHunt.call(createPayload, onFormCallback);
+        createHunt.call(
+          {
+            ...state,
+            initialTags:
+              initialTags === undefined
+                ? undefined
+                : parseInitialTags(initialTags),
+          },
+          onFormCallback,
+        );
       }
     },
     [
-      onFormCallback,
-      puzzleCreationDiscordChannel,
+      huntId,
+      name,
+      initialTags,
+      mailingLists,
+      signupMessage,
+      moreInfo,
+      openSignups,
+      hasGuessQueue,
+      defaultRoles,
+      allowUnlockablePuzzles,
+      allowVoiceDingwords,
+      termsOfUse,
+      homepageUrl,
+      isArchived,
+      archivedHuntUrl,
+      submitTemplate,
+      customLinkName,
+      customLinkUrl,
+      customLinkEmbed,
       announcementDiscordChannel,
+      puzzleCreationDiscordChannel,
       puzzleHooksDiscordChannel,
       firehoseDiscordChannel,
       memberDiscordRole,
-      allowPuzzleEmbed,
-      archivedHuntUrl,
-      defaultRoles,
-      hasGuessQueue,
-      homepageUrl,
-      huntId,
-      initialTags,
-      isArchived,
-      mailingLists,
-      moreInfo,
-      name,
-      openSignups,
-      originalHuntUrlRegex,
-      signupMessage,
-      submitTemplate,
-      termsOfUse,
-      customLinkUrl,
-      customLinkName,
-      customLinkEmbed,
-      allowUnlockablePuzzles,
+      onFormCallback,
     ],
   );
 
@@ -597,7 +562,7 @@ const HuntEditPage = () => {
       </Modal.Body>
       <Modal.Footer>
         <Button variant="primary" onClick={toggleShowTermsOfUsePreview}>
-          Close
+          {t("common.close", "Close")}
         </Button>
       </Modal.Footer>
     </Modal>,
@@ -606,9 +571,26 @@ const HuntEditPage = () => {
 
   const idPrefix = useId();
 
+  const roleOptions = useMemo(() => {
+    const labels: Record<HuntDefaultRole, string> = {
+      operator: t("hunterList.operator", "Operator"),
+    };
+    return HUNT_DEFAULT_ROLES.map(
+      (role): RoleSelectOption => ({ value: role, label: labels[role] }),
+    );
+  }, [t]);
+  const selectedRoleOptions = useMemo(
+    () => roleOptions.filter((option) => defaultRoles.includes(option.value)),
+    [roleOptions, defaultRoles],
+  );
+
   return (
     <Container>
-      <h1>{huntId ? "Edit Hunt" : "New Hunt"}</h1>
+      <h1>
+        {huntId
+          ? t("huntEdit.title.edit", "Edit Hunt")
+          : t("huntEdit.title.new", "New Hunt")}
+      </h1>
 
       <Form onSubmit={onFormSubmit}>
         <FormGroup
@@ -617,7 +599,7 @@ const HuntEditPage = () => {
           controlId={`${idPrefix}-hunt-form-name`}
         >
           <FormLabel column xs={3}>
-            Name
+            {t("huntEdit.name", "Name")}
           </FormLabel>
           <Col xs={9}>
             <FormControl
@@ -628,24 +610,35 @@ const HuntEditPage = () => {
             />
           </Col>
         </FormGroup>
-        {huntId ? null : (
-          <FormGroup as={Row} className="mb-3">
+
+        {!huntId && (
+          <FormGroup
+            as={Row}
+            className="mb-3"
+            controlId={`${idPrefix}-hunt-form-initial-tags`}
+          >
             <FormLabel column xs={3}>
-              Initial tags
+              {t("huntEdit.initialTags.field", "Initial tags")}
             </FormLabel>
             <Col xs={9}>
               <FormControl
-                id={`${idPrefix}-hunt-form-name`}
                 type="text"
-                value={initialTags}
-                onChange={onTagsChanged}
+                value={initialTags ?? defaultInitialTags}
+                onChange={onInitialTagsChanged}
                 disabled={disableForm}
               />
+              <FormText>
+                {t(
+                  "huntEdit.initialTags.help",
+                  `These (comma-separated) tags will be created along with
+                  the hunt. Leave this blank to start without any tags.`,
+                )}
+              </FormText>
             </Col>
           </FormGroup>
         )}
 
-        <h3>Users and permissions</h3>
+        <h3>{t("huntEdit.usersAndPermissions", "Users and permissions")}</h3>
 
         <FormGroup
           as={Row}
@@ -653,7 +646,7 @@ const HuntEditPage = () => {
           controlId={`${idPrefix}-hunt-form-signup-message`}
         >
           <FormLabel column xs={3}>
-            Signup message
+            {t("huntEdit.signupMessage.field", "Signup message")}
           </FormLabel>
           <Col xs={9}>
             <FormControl
@@ -663,62 +656,80 @@ const HuntEditPage = () => {
               disabled={disableForm}
             />
             <FormText>
-              This message (rendered as markdown) will be shown to users who
-              aren&apos;t part of the hunt. This is a good place to put
-              directions for how to sign up.
+              {t(
+                "huntEdit.signupMessage.help",
+                `This message (rendered as markdown) will be shown to users who
+                aren't part of the hunt. This is a good place to put directions
+                for how to sign up.`,
+              )}
             </FormText>
           </Col>
         </FormGroup>
 
-        <FormGroup as={Row} className="mb-3">
+        <FormGroup
+          as={Row}
+          className="mb-3"
+          controlId={`${idPrefix}-hunt-form-more-info`}
+        >
           <FormLabel column xs={3}>
-            More Information
+            {t("huntEdit.moreInfo.field", "More information")}
           </FormLabel>
           <Col xs={9}>
             <FormControl
-              id={`${idPrefix}-hunt-form-more-info`}
               as="textarea"
               value={moreInfo}
               onChange={onMoreInfoChanged}
               disabled={disableForm}
             />
             <FormText>
-              This message (rendered as markdown) will be shown to users on the
-              More page of the hunt. This could include things like links to
-              resources, or other more or less static information.
+              {t(
+                "huntEdit.moreInfo.help",
+                `This message (rendered as markdown) will be shown to members
+                on the hunt's More page. It's a good place for links to
+                resources and other static information. Anyone signed in to
+                Jolly Roger can read it, so don't put anything private here.`,
+              )}
             </FormText>
           </Col>
         </FormGroup>
 
-        <FormGroup as={Row} className="mb-3">
+        <FormGroup
+          as={Row}
+          className="mb-3"
+          controlId={`${idPrefix}-hunt-form-default-roles`}
+        >
           <FormLabel column xs={3}>
-            Default roles
+            {t("huntEdit.defaultRoles.field", "Default roles")}
           </FormLabel>
           <Col xs={9}>
             <Select
-              id={`${idPrefix}-hunt-form-default-roles`}
+              inputId={`${idPrefix}-hunt-form-default-roles`}
               isMulti
-              options={huntRolesList.map((r) => {
-                return { label: r, value: r };
-              })}
-              value={defaultRoles.map((r) => {
-                return { label: r, value: r };
-              })}
+              isDisabled={disableForm}
+              options={roleOptions}
+              value={selectedRoleOptions}
               onChange={onDefaultRolesChanged}
+              theme={theme.reactSelectTheme}
             />
             <FormText>
-              Users joining this hunt will be automatically assigned these
-              roles.
+              {t(
+                "huntEdit.defaultRoles.help",
+                `Every member of this hunt gets these roles' permissions
+                without the roles being assigned to their accounts, but not
+                operator notifications (guesses to check, @operator mentions)
+                or the right to promote and demote operators.`,
+              )}
             </FormText>
           </Col>
         </FormGroup>
+
         <FormGroup
           as={Row}
           className="mb-3"
           controlId={`${idPrefix}-hunt-form-open-signups`}
         >
           <FormLabel column xs={3}>
-            Open invites
+            {t("huntEdit.openInvites.field", "Open invites")}
           </FormLabel>
           <Col xs={9}>
             <FormCheck
@@ -728,9 +739,12 @@ const HuntEditPage = () => {
               disabled={disableForm}
             />
             <FormText>
-              If open invites are enabled, then any current member of the hunt
-              can add a new member to the hunt. Otherwise, only operators can
-              add new members.
+              {t(
+                "huntEdit.openInvites.help",
+                `If open invites are enabled, then any current member of the
+                hunt can add a new member to the hunt. Otherwise, only
+                admins can add new members.`,
+              )}
             </FormText>
           </Col>
         </FormGroup>
@@ -741,7 +755,7 @@ const HuntEditPage = () => {
           controlId={`${idPrefix}-hunt-form-has-guess-queue`}
         >
           <FormLabel column xs={3}>
-            Guess queue
+            {t("huntEdit.guessQueue.field", "Guess queue")}
           </FormLabel>
           <Col xs={9}>
             <FormCheck
@@ -751,9 +765,12 @@ const HuntEditPage = () => {
               disabled={disableForm}
             />
             <FormText>
-              If enabled, users can submit guesses for puzzles but operators
-              must mark them as correct. If disabled, any user can enter the
-              puzzle answer.
+              {t(
+                "huntEdit.guessQueue.help",
+                `If enabled, users can submit guesses for puzzles but
+                operators must mark them as correct. If disabled, any user can
+                enter the puzzle answer.`,
+              )}
             </FormText>
           </Col>
         </FormGroup>
@@ -761,10 +778,13 @@ const HuntEditPage = () => {
         <FormGroup
           as={Row}
           className="mb-3"
-          controlId={`${idPrefix}-hunt-form-has-guess-queue`}
+          controlId={`${idPrefix}-hunt-form-allow-unlockable-puzzles`}
         >
           <FormLabel column xs={3}>
-            Allow unlockable puzzles
+            {t(
+              "huntEdit.allowUnlockablePuzzles.field",
+              "Allow unlockable puzzles",
+            )}
           </FormLabel>
           <Col xs={9}>
             <FormCheck
@@ -774,8 +794,43 @@ const HuntEditPage = () => {
               disabled={disableForm}
             />
             <FormText>
-              If enabled, users can create puzzles that are marked as
-              unlockable. If disabled, all puzzles are created unlocked.
+              {t(
+                "huntEdit.allowUnlockablePuzzles.help",
+                `If enabled, puzzles can be added in a locked state and
+                members can vote on which to unlock. If disabled, all puzzles
+                are created unlocked.`,
+              )}
+            </FormText>
+          </Col>
+        </FormGroup>
+
+        <FormGroup
+          as={Row}
+          className="mb-3"
+          controlId={`${idPrefix}-hunt-form-allow-voice-dingwords`}
+        >
+          <FormLabel column xs={3}>
+            {t(
+              "huntEdit.allowVoiceDingwords.field",
+              "Allow voice dingwords in calls",
+            )}
+          </FormLabel>
+          <Col xs={9}>
+            <FormCheck
+              id={`${idPrefix}-hunt-form-allow-voice-dingwords`}
+              checked={allowVoiceDingwords}
+              onChange={onAllowVoiceDingwordsChanged}
+              disabled={disableForm}
+            />
+            <FormText>
+              {t(
+                "huntEdit.allowVoiceDingwords.help",
+                `If enabled, members can choose to have their own speech in
+                puzzle calls transcribed on their device, so teammates who
+                opt in hear about their dingwords being said. Nobody is
+                transcribed without turning it on for themselves, and only
+                their own speech is ever transcribed.`,
+              )}
             </FormText>
           </Col>
         </FormGroup>
@@ -786,7 +841,7 @@ const HuntEditPage = () => {
           controlId={`${idPrefix}-hunt-form-terms-of-use`}
         >
           <FormLabel column xs={3}>
-            Terms of use
+            {t("huntEdit.termsOfUse.field", "Terms of use")}
           </FormLabel>
           <Col xs={9}>
             <FormControl
@@ -796,15 +851,18 @@ const HuntEditPage = () => {
               disabled={disableForm}
             />
             <FormText>
-              If specified, this text (rendered as Markdown) will be shown to
-              users when the first visit the hunt website, and they will be
-              required to accept it before they can proceed.
+              {t(
+                "huntEdit.termsOfUse.help",
+                `If specified, this text (rendered as Markdown) will be shown
+                to users when the first visit the hunt website, and they will
+                be required to accept it before they can proceed.`,
+              )}
               <ActionButtonRow>
                 <Button
                   variant="secondary"
                   onClick={toggleShowTermsOfUsePreview}
                 >
-                  Preview
+                  {t("huntEdit.termsOfUse.preview", "Preview")}
                 </Button>
               </ActionButtonRow>
             </FormText>
@@ -813,7 +871,7 @@ const HuntEditPage = () => {
 
         {termsOfUsePreview}
 
-        <h3>Hunt website</h3>
+        <h3>{t("huntEdit.huntWebsite", "Hunt website")}</h3>
 
         <FormGroup
           as={Row}
@@ -821,7 +879,7 @@ const HuntEditPage = () => {
           controlId={`${idPrefix}-hunt-form-homepage-url`}
         >
           <FormLabel column xs={3}>
-            Homepage URL
+            {t("huntEdit.url.field", "Homepage URL")}
           </FormLabel>
           <Col xs={9}>
             <FormControl
@@ -831,8 +889,61 @@ const HuntEditPage = () => {
               disabled={disableForm}
             />
             <FormText>
-              If provided, a link to the hunt homepage will be placed on the
-              landing page.
+              {t(
+                "huntEdit.url.help",
+                "If provided, a link to the hunt homepage will be placed on the landing page.",
+              )}
+            </FormText>
+          </Col>
+        </FormGroup>
+
+        <FormGroup
+          as={Row}
+          className="mb-3"
+          controlId={`${idPrefix}-hunt-form-is-archived`}
+        >
+          <FormLabel column xs={3}>
+            {t("huntEdit.archived.field", "Archived")}
+          </FormLabel>
+          <Col xs={9}>
+            <FormCheck
+              id={`${idPrefix}-hunt-form-is-archived`}
+              checked={isArchived}
+              onChange={onIsArchivedChanged}
+              disabled={disableForm}
+            />
+            <FormText>
+              {t(
+                "huntEdit.archived.help",
+                `If archived, this hunt is listed below active hunts on the
+                hunt list. It otherwise works as normal.`,
+              )}
+            </FormText>
+          </Col>
+        </FormGroup>
+
+        <FormGroup
+          as={Row}
+          className="mb-3"
+          controlId={`${idPrefix}-hunt-form-archived-hunt-url`}
+        >
+          <FormLabel column xs={3}>
+            {t("huntEdit.archivedUrl.field", "Archive URL")}
+          </FormLabel>
+          <Col xs={9}>
+            <FormControl
+              type="text"
+              value={archivedHuntUrl}
+              onChange={onArchivedHuntUrlChanged}
+              disabled={disableForm}
+            />
+            <FormText>
+              {t(
+                "huntEdit.archivedUrl.help",
+                `If provided, this replaces the homepage URL as the hunt link
+                in the navigation bar, e.g. once the hunt site has moved to an
+                archive.`,
+              )}
             </FormText>
           </Col>
         </FormGroup>
@@ -843,7 +954,7 @@ const HuntEditPage = () => {
           controlId={`${idPrefix}-hunt-form-submit-template`}
         >
           <FormLabel column xs={3}>
-            Submit URL template
+            {t("huntEdit.submitUrlTemplate.field", "Submit URL template")}
           </FormLabel>
           <Col xs={9}>
             <FormControl
@@ -853,106 +964,111 @@ const HuntEditPage = () => {
               disabled={disableForm}
             />
             <FormText>
-              If provided, this{" "}
-              <a href="https://mustache.github.io/mustache.5.html">
-                Mustache template
-              </a>{" "}
-              is used to generate the link to the guess submission page. It gets
-              as context a{" "}
-              <a href="https://developer.mozilla.org/en-US/docs/Web/API/URL">
-                parsed URL
-              </a>
-              {", "}
-              providing variables like <code>hostname</code> or{" "}
-              <code>pathname</code>
-              {". "}
-              Because this will be used as a link directly, make sure to use
-              &quot;triple-mustaches&quot; so that the URL components
-              aren&apos;t escaped. As an example, setting this to{" "}
-              <code>{"{{{origin}}}/submit{{{pathname}}}"}</code> would work for
-              the 2018 Mystery Hunt. If not specified, the puzzle URL is used as
-              the link to the guess submission page.
+              <Trans
+                i18nKey="huntEdit.submitUrlTemplate.help"
+                t={t}
+                components={{
+                  MustacheLink: (
+                    // oxlint-disable-next-line jsx-a11y/anchor-has-content -- i18next Trans fills in content
+                    <a href="https://mustache.github.io/mustache.5.html" />
+                  ),
+                  parsedUrlLink: (
+                    // oxlint-disable-next-line jsx-a11y/anchor-has-content -- i18next Trans fills in content
+                    <a href="https://developer.mozilla.org/en-US/docs/Web/API/URL" />
+                  ),
+                  code: <code />,
+                }}
+                defaults={`If provided, this <MustacheLink>Mustache template</MustacheLink>
+                          is used to generate the link to the guess submission page. It gets
+                          as context a <parsedUrlLink>parsed URL</parsedUrlLink>, providing
+                          variables like <code>hostname</code> or <code>pathname</code>.
+                          Because this will be used as a link directly, make sure to use
+                          "triple-mustaches" so that the URL components aren't escaped. As an
+                          example, setting this to <code>{{{origin}}}/submit{{{pathname}}}</code>
+                          would work for the 2018 Mystery Hunt. If not specified, the puzzle
+                          URL is used as the link to the guess submission page.`}
+              />
             </FormText>
           </Col>
         </FormGroup>
 
-        <FormGroup as={Row} className="mb-3">
+        <h4>{t("huntEdit.customLink.heading", "Custom navigation link")}</h4>
+
+        <FormGroup
+          as={Row}
+          className="mb-3"
+          controlId={`${idPrefix}-hunt-form-custom-link-name`}
+        >
           <FormLabel column xs={3}>
-            Allow puzzle embedding
+            {t("huntEdit.customLink.name.field", "Link name")}
+          </FormLabel>
+          <Col xs={9}>
+            <FormControl
+              type="text"
+              value={customLinkName}
+              onChange={onCustomLinkNameChanged}
+              disabled={disableForm}
+            />
+            <FormText>
+              {t(
+                "huntEdit.customLink.name.help",
+                `If a name and URL are both provided, an extra link with this
+                name is shown in the hunt navigation bar.`,
+              )}
+            </FormText>
+          </Col>
+        </FormGroup>
+
+        <FormGroup
+          as={Row}
+          className="mb-3"
+          controlId={`${idPrefix}-hunt-form-custom-link-url`}
+        >
+          <FormLabel column xs={3}>
+            {t("huntEdit.customLink.url.field", "Link URL")}
+          </FormLabel>
+          <Col xs={9}>
+            <FormControl
+              type="text"
+              value={customLinkUrl}
+              onChange={onCustomLinkUrlChanged}
+              disabled={disableForm}
+            />
+          </Col>
+        </FormGroup>
+
+        <FormGroup
+          as={Row}
+          className="mb-3"
+          controlId={`${idPrefix}-hunt-form-custom-link-embed`}
+        >
+          <FormLabel column xs={3}>
+            {t("huntEdit.customLink.embed.field", "Embed link")}
           </FormLabel>
           <Col xs={9}>
             <FormCheck
-              id={`${idPrefix}-hunt-form-allow-embed`}
-              checked={allowPuzzleEmbed}
-              onChange={onAllowEmbedChanged}
-              disabled={disableForm}
+              id={`${idPrefix}-hunt-form-custom-link-embed`}
               type="switch"
-              label={allowPuzzleEmbed ? "Allowed" : "Not allowed"}
-            />
-            <FormText>
-              If enabled, we will allow users to view puzzle pages in Jolly
-              Roger. This should be disabled where site security settings (e.g.
-              CORS) prevent us from iFraming the website.
-            </FormText>
-          </Col>
-        </FormGroup>
-
-        <FormGroup as={Row} className="mb-3">
-          <FormLabel column xs={3}>
-            Archive hunt
-          </FormLabel>
-          <Col xs={9}>
-            <FormCheck
-              id={`${idPrefix}-hunt-form-is-archived`}
-              checked={isArchived}
-              onChange={onIsArchivedChanged}
+              checked={customLinkEmbed}
+              onChange={onCustomLinkEmbedChanged}
               disabled={disableForm}
+              label={
+                customLinkEmbed
+                  ? t("huntEdit.customLink.embed.enabled", "Embedded")
+                  : t("huntEdit.customLink.embed.disabled", "Opens in new tab")
+              }
             />
             <FormText>
-              If archived, this hunt will be displayed below non-archived hunts.
+              {t(
+                "huntEdit.customLink.embed.help",
+                `If enabled, the linked page is embedded inside Jolly Roger.
+                Otherwise it opens in a new tab.`,
+              )}
             </FormText>
           </Col>
         </FormGroup>
 
-        <FormGroup as={Row} className="mb-3">
-          <FormLabel column xs={3}>
-            Archive URL
-          </FormLabel>
-          <Col xs={9}>
-            <FormControl
-              id={`${idPrefix}-hunt-form-archive-url`}
-              type="text"
-              value={archivedHuntUrl}
-              onChange={onArchivedHuntUrlChanged}
-              disabled={disableForm}
-            />
-            <FormText>
-              If provided, this will replace the Homepage URL in various places
-              in the site.
-            </FormText>
-          </Col>
-        </FormGroup>
-
-        <FormGroup as={Row} className="mb-3">
-          <FormLabel column xs={3}>
-            Original Hunt URL Regex
-          </FormLabel>
-          <Col xs={9}>
-            <FormControl
-              id={`${idPrefix}-hunt-form-original-pattern`}
-              type="text"
-              value={originalHuntUrlRegex}
-              onChange={onOriginalHuntUrlRegexChanged}
-              disabled={disableForm}
-            />
-            <FormText>
-              If an archive URL (above), then it will replace this pattern
-              instead of the Homepage URL.
-            </FormText>
-          </Col>
-        </FormGroup>
-
-        <h3>External integrations</h3>
+        <h3>{t("huntEdit.externalIntegrations", "External integrations")}</h3>
 
         <FormGroup
           as={Row}
@@ -960,7 +1076,7 @@ const HuntEditPage = () => {
           controlId={`${idPrefix}-hunt-form-mailing-lists`}
         >
           <FormLabel column xs={3}>
-            Mailing lists
+            {t("huntEdit.mailingLists.field", "Mailing lists")}
           </FormLabel>
           <Col xs={9}>
             <FormControl
@@ -970,8 +1086,10 @@ const HuntEditPage = () => {
               disabled={disableForm}
             />
             <FormText>
-              Users joining this hunt will be automatically added to all of
-              these (comma-separated) lists
+              {t(
+                "huntEdit.mailingLists.help",
+                "Users joining this hunt will be automatically added to all of these (comma-separated) lists",
+              )}
             </FormText>
           </Col>
         </FormGroup>
@@ -981,36 +1099,13 @@ const HuntEditPage = () => {
             <FormGroup
               as={Row}
               className="mb-3"
-              controlId={`${idPrefix}-hunt-form-puzzle-hooks-discord-channel`}
-            >
-              <FormLabel
-                column
-                xs={3}
-                htmlFor="hunt-form-puzzle-hooks-discord-channel"
-              >
-                Puzzle creation Discord channel
-              </FormLabel>
-              <Col xs={9}>
-                <DiscordChannelSelector
-                  guildId={guildId}
-                  disable={disableForm}
-                  value={puzzleCreationDiscordChannel}
-                  onChange={onPuzzleCreationDiscordChannelChanged}
-                />
-                <FormText>
-                  If this field is specified, when a puzzle in this hunt is{" "}
-                  <strong>added</strong>, a message will be sent to the
-                  specified channel.
-                </FormText>
-              </Col>
-            </FormGroup>
-            <FormGroup
-              as={Row}
-              className="mb-3"
               controlId={`${idPrefix}-hunt-form-announcement-discord-channel`}
             >
               <FormLabel column xs={3}>
-                Puzzle notifications Discord channel
+                {t(
+                  "huntEdit.announcementChannel.field",
+                  "Hunt announcements Discord channel",
+                )}
               </FormLabel>
               <Col xs={9}>
                 <DiscordChannelSelector
@@ -1020,8 +1115,39 @@ const HuntEditPage = () => {
                   onChange={onAnnnouncementDiscordChannelChanged}
                 />
                 <FormText>
-                  If this field is specified, announcements made on Jolly Meow
-                  will be mirrored to this channel.
+                  {t(
+                    "huntEdit.announcementChannel.help",
+                    "If this field is specified, announcements made on Jolly Roger will be mirrored to this channel.",
+                  )}
+                </FormText>
+              </Col>
+            </FormGroup>
+
+            <FormGroup
+              as={Row}
+              className="mb-3"
+              controlId={`${idPrefix}-hunt-form-puzzle-creation-discord-channel`}
+            >
+              <FormLabel column xs={3}>
+                {t(
+                  "huntEdit.puzzleCreationChannel.field",
+                  "Puzzle creation Discord channel",
+                )}
+              </FormLabel>
+              <Col xs={9}>
+                <DiscordChannelSelector
+                  guildId={guildId}
+                  disable={disableForm}
+                  value={puzzleCreationDiscordChannel}
+                  onChange={onPuzzleCreationDiscordChannelChanged}
+                />
+                <FormText>
+                  {t(
+                    "huntEdit.puzzleCreationChannel.help",
+                    `If this field is specified, when a puzzle in this hunt is
+                    added, a message will be sent to the specified channel
+                    instead of the puzzle notifications channel.`,
+                  )}
                 </FormText>
               </Col>
             </FormGroup>
@@ -1032,7 +1158,10 @@ const HuntEditPage = () => {
               controlId={`${idPrefix}-hunt-form-puzzle-hooks-discord-channel`}
             >
               <FormLabel column xs={3}>
-                Puzzle notifications Discord channel
+                {t(
+                  "huntEdit.puzzleChannel.field",
+                  "Puzzle notifications Discord channel",
+                )}
               </FormLabel>
               <Col xs={9}>
                 <DiscordChannelSelector
@@ -1042,9 +1171,13 @@ const HuntEditPage = () => {
                   onChange={onPuzzleHooksDiscordChannelChanged}
                 />
                 <FormText>
-                  If this field is specified, when a puzzle in this hunt is{" "}
-                  <strong>solved</strong>, a message will be sent to the
-                  specified channel.
+                  {t(
+                    "huntEdit.puzzleChannel.help",
+                    `If this field is specified, when a puzzle in this hunt is
+                    solved, a message will be sent to the specified channel.
+                    Puzzle creation messages also go here unless a puzzle
+                    creation channel is set.`,
+                  )}
                 </FormText>
               </Col>
             </FormGroup>
@@ -1055,7 +1188,10 @@ const HuntEditPage = () => {
               controlId={`${idPrefix}-hunt-form-firehose-discord-channel`}
             >
               <FormLabel column xs={3}>
-                Firehose Discord channel
+                {t(
+                  "huntEdit.firehoseChannel.field",
+                  "Firehose Discord channel",
+                )}
               </FormLabel>
               <Col xs={9}>
                 <DiscordChannelSelector
@@ -1065,9 +1201,13 @@ const HuntEditPage = () => {
                   onChange={onFirehoseDiscordChannelChanged}
                 />
                 <FormText>
-                  If this field is specified, all chat messages written in
-                  puzzles associated with this hunt will be mirrored to the
-                  specified Discord channel.
+                  {t(
+                    "huntEdit.firehoseChannel.help",
+                    `If this field is specified, all chat messages written in
+                    puzzles associated with this hunt will be mirrored to the
+                    specified Discord channel. Puzzle renames are posted here
+                    too.`,
+                  )}
                 </FormText>
               </Col>
             </FormGroup>
@@ -1078,7 +1218,7 @@ const HuntEditPage = () => {
               controlId={`${idPrefix}-hunt-form-member-discord-role`}
             >
               <FormLabel column xs={3}>
-                Discord role for members
+                {t("huntEdit.discordRole.field", "Discord role for members")}
               </FormLabel>
               <Col xs={9}>
                 <DiscordRoleSelector
@@ -1088,70 +1228,26 @@ const HuntEditPage = () => {
                   onChange={onMemberDiscordRoleChanged}
                 />
                 <FormText>
-                  If set, then members of the hunt that have linked their
+                  {t(
+                    "huntEdit.discordRole.help",
+                    `If set, then members of the hunt that have linked their
                   Discord profile are added to the specified Discord role. Note
                   that for continuity, if this setting is changed, Jolly Roger
-                  will not touch the old role (e.g. to remove members)
+                  will not touch the old role (e.g. to remove members)`,
+                  )}
                 </FormText>
               </Col>
             </FormGroup>
           </>
         ) : (
           <Alert variant="info">
-            <FontAwesomeIcon icon={faInfo} fixedWidth />
-            Discord has not been configured, so Discord settings are disabled.
+            <FontAwesomeIcon icon={faInfo} />
+            {t(
+              "huntEdit.discordNotConfigured",
+              "Discord has not been configured, so Discord settings are disabled.",
+            )}
           </Alert>
         )}
-
-        <h3>Additional settings</h3>
-        <h4>Custom Menu Link</h4>
-        <FormGroup
-          as={Row}
-          className="mb-3"
-          controlId={`${idPrefix}-hunt-form-custom-url`}
-        >
-          <FormLabel column xs={3}>
-            Custom link name
-          </FormLabel>
-          <Col xs={9}>
-            <FormControl
-              type="text"
-              value={customLinkName}
-              onChange={onCustomLinkNameChanged}
-              disabled={disableForm}
-            />
-          </Col>
-          <FormLabel column xs={3}>
-            Custom URL
-          </FormLabel>
-          <Col xs={9}>
-            <FormControl
-              type="text"
-              value={customLinkUrl}
-              onChange={onCustomLinkUrlChanged}
-              disabled={disableForm}
-            />
-            <FormText>
-              If provided, a link to the hunt homepage will be placed on the
-              landing page.
-            </FormText>
-          </Col>
-          <FormLabel column xs={3}>
-            Embed custom link
-          </FormLabel>
-          <Col xs={9}>
-            <FormCheck
-              checked={customLinkEmbed}
-              onChange={onCustomLinkEmbedChanged}
-              disabled={disableForm}
-              label={customLinkEmbed ? "Enabled" : "Disabled"}
-            />
-            <FormText>
-              If enabled, we will embed the custom link provided in Jolly Roger.
-              Otherwise, it's a link.
-            </FormText>
-          </Col>
-        </FormGroup>
 
         <div ref={footer}>
           {submitState === SubmitState.FAILED && (
@@ -1159,14 +1255,19 @@ const HuntEditPage = () => {
           )}
           {submitState === SubmitState.SUCCESS && (
             <Alert variant="success" dismissible onClose={onSuccessDismiss}>
-              Hunt information successfully updated
+              {t(
+                "huntEdit.saveSuccess",
+                "Hunt information successfully updated",
+              )}
             </Alert>
           )}
 
           <ActionButtonRow>
             <FormGroup className="mb-3">
               <Button variant="primary" type="submit" disabled={disableForm}>
-                {huntId ? "Save" : "Create"}
+                {huntId
+                  ? t("common.save", "Save")
+                  : t("huntEdit.create", "Create")}
               </Button>
             </FormGroup>
           </ActionButtonRow>

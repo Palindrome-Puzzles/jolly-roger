@@ -1,33 +1,38 @@
-import { check, Match } from "meteor/check";
-import { Meteor } from "meteor/meteor";\
+import { check } from "meteor/check";
+import { Meteor } from "meteor/meteor";
 import Logger from "../../Logger";
-import Guesses, { GuessStates } from "../../lib/models/Guesses";
+import Guesses from "../../lib/models/Guesses";
 import Hunts from "../../lib/models/Hunts";
 import MeteorUsers from "../../lib/models/MeteorUsers";
 import Puzzles from "../../lib/models/Puzzles";
 import { userMayUpdateGuessesForHunt } from "../../lib/permission_stubs";
 import setGuessState from "../../methods/setGuessState";
+import assertNotWhiteboardPuzzle from "../assertNotWhiteboardPuzzle";
 import transitionGuess from "../transitionGuess";
 import defineMethod from "./defineMethod";
 
 defineMethod(setGuessState, {
-  validate(arg) {
-    check(arg, {
-      guessId: String,
-      state: Match.OneOf(...GuessStates.options),
-      additionalNotes: Match.Optional(String),
-      correctAnswer: Match.Optional(String),
-    });
-    return arg;
-  },
-
   async run({ guessId, state, additionalNotes, correctAnswer }) {
     check(this.userId, String);
+
+    const correctedAnswer = correctAnswer?.trim();
+    if (correctedAnswer !== undefined) {
+      if (state !== "correct") {
+        throw new Meteor.Error(
+          400,
+          "A corrected answer only goes with marking a guess correct",
+        );
+      }
+      if (correctedAnswer === "") {
+        throw new Meteor.Error(400, "Corrected answer must not be blank");
+      }
+    }
 
     const guess = await Guesses.findOneAsync(guessId);
     if (!guess) {
       throw new Meteor.Error(404, "No such guess");
     }
+    await assertNotWhiteboardPuzzle(guess.puzzle);
 
     const puzzle = await Puzzles.findOneAsync(guess.puzzle);
     if (!puzzle) {
@@ -47,13 +52,8 @@ defineMethod(setGuessState, {
       guess: guess._id,
       state,
       additionalNotes,
-      correctAnswer,
+      correctAnswer: correctedAnswer,
     });
-    await transitionGuess(
-      guess,
-      state,
-      additionalNotes,
-      correctAnswer,
-    );
+    await transitionGuess(guess, state, additionalNotes, correctedAnswer);
   },
 });

@@ -6,7 +6,8 @@ import { faEraser } from "@fortawesome/free-solid-svg-icons/faEraser";
 import { faList } from "@fortawesome/free-solid-svg-icons/faList";
 import { faTable } from "@fortawesome/free-solid-svg-icons/faTable";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import React, {
+import type React from "react";
+import {
   useCallback,
   useId,
   useLayoutEffect,
@@ -27,12 +28,15 @@ import InputGroup from "react-bootstrap/InputGroup";
 import OverlayTrigger from "react-bootstrap/OverlayTrigger";
 import Table from "react-bootstrap/Table";
 import ToggleButton from "react-bootstrap/ToggleButton";
-import ToggleButtonGroup from "react-bootstrap/ToggleButtonGroup";
 import Tooltip from "react-bootstrap/Tooltip";
-import { Link, useParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { Link, useParams } from "react-router";
 import styled, { css } from "styled-components";
 import { indexedById } from "../../lib/listUtils";
-import type { PuzzleType } from "../../lib/models/Puzzles";
+import type {
+  PuzzleNoteContentType,
+  PuzzleType,
+} from "../../lib/models/Puzzles";
 import Puzzles from "../../lib/models/Puzzles";
 import type { TagType } from "../../lib/models/Tags";
 import Tags from "../../lib/models/Tags";
@@ -40,22 +44,22 @@ import puzzlesForPuzzleList from "../../lib/publications/puzzlesForPuzzleList";
 import { computeSolvedness } from "../../lib/solvedness";
 import { useBreadcrumb } from "../hooks/breadcrumb";
 import {
+  type NotesPageViewMode,
   useNotesPageShowSolved,
   useNotesPageViewMode,
 } from "../hooks/persisted-state";
+import useTagSynonyms from "../hooks/useTagSynonyms";
 import useTypedSubscribe from "../hooks/useTypedSubscribe";
+import {
+  puzzlesMatchingSearchString,
+  puzzlesMatchingSolvedFilter,
+} from "../search";
 import RelativeTime from "./RelativeTime";
+import ResponsiveToggleButtonGroup from "./styling/ResponsiveToggleButtonGroup";
 import TagList from "./TagList";
 
-// Renamed to avoid confusion with the main view table
-const AccordionInnerTable = styled(Table)`
+const NoteTable = styled(Table)`
   color: ${({ theme }) => theme.colors.text};
-`;
-
-const StyledToggleButtonGroup = styled(ToggleButtonGroup)`
-  @media (width < 360px) {
-    width: 100%;
-  }
 `;
 
 const ControlsContainer = styled.div`
@@ -71,24 +75,30 @@ const SearchFormGroup = styled(FormGroup)`
   min-width: 250px;
 `;
 
-const PuzzleListToolbar = styled.div`
+const NotesToolbar = styled.div`
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-end;
   margin-bottom: 0.5em;
 `;
 
-// Styled component for the sticky header table
 const StickyHeaderTable = styled(Table)`
   thead th {
     position: sticky;
     top: 0;
     z-index: 10;
-    box-shadow: 0 2px 2px -1px rgb(0 0 0 / 20%);
-    border-bottom: 2px solid #dee2e6;
+    box-shadow: 0 2px 2px -1px ${({ theme }) => theme.colors.notesHeaderShadow};
+    border-bottom: 2px solid ${({ theme }) => theme.colors.border};
   }
 `;
 
-// Styles for expandable cell content
+const NotesTableHeader = styled.th<{ $width: string }>`
+  width: ${({ $width }) => $width};
+`;
+
+const UpdatedCell = styled.td`
+  min-width: 120px;
+`;
+
 const ExpandableContent = styled.div<{
   $expanded: boolean;
   $clickable: boolean;
@@ -100,7 +110,7 @@ const ExpandableContent = styled.div<{
       cursor: pointer;
 
       &:hover {
-        background-color: rgb(0 0 0 / 2%);
+        background-color: rgb(128 128 128 / 10%);
       }
     `}
 
@@ -122,14 +132,20 @@ const ExpandButton = styled(Button)`
   vertical-align: baseline;
 `;
 
-const ExpandableCell = ({ text }: { text: string | undefined | null }) => {
+const PEEK_HOLD_MS = 300;
+
+// Long note text is clamped to a few lines. A click expands it for good; a
+// press-and-hold peeks at it until the mouse is released.
+const ExpandableCell = ({ text }: { text: string | undefined }) => {
+  const { t } = useTranslation();
+  const id = useId();
   const [expanded, setExpanded] = useState(false);
+  const [peeking, setPeeking] = useState(false);
   const [isOverflowing, setIsOverflowing] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
-  const id = useId();
-
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const isLongPress = useRef(false);
+  const holdTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
 
   useLayoutEffect(() => {
     const checkOverflow = () => {
@@ -141,105 +157,105 @@ const ExpandableCell = ({ text }: { text: string | undefined | null }) => {
     checkOverflow();
     window.addEventListener("resize", checkOverflow);
     return () => window.removeEventListener("resize", checkOverflow);
-  }, [expanded]);
+  }, [expanded, text]);
 
-  // --- Interaction Handlers ---
-
-  const handleMouseDown = useCallback(() => {
-    if (expanded) return;
-
-    isLongPress.current = false;
-    timerRef.current = setTimeout(() => {
-      isLongPress.current = true;
-      setExpanded(true);
-    }, 300);
-  }, [expanded]);
-
-  const handleMouseUp = useCallback((_e: React.MouseEvent) => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
+  const clearHoldTimer = useCallback(() => {
+    if (holdTimer.current !== undefined) {
+      clearTimeout(holdTimer.current);
+      holdTimer.current = undefined;
     }
-    if (isLongPress.current) {
+  }, []);
+
+  const onMouseDown = useCallback(() => {
+    if (expanded) {
+      return;
+    }
+    holdTimer.current = setTimeout(() => {
+      setPeeking(true);
+      setExpanded(true);
+    }, PEEK_HOLD_MS);
+  }, [expanded]);
+
+  const onMouseUp = useCallback(() => {
+    clearHoldTimer();
+    if (peeking) {
+      setPeeking(false);
       setExpanded(false);
     } else {
       setExpanded((prev) => !prev);
     }
-    isLongPress.current = false;
-  }, []);
+  }, [clearHoldTimer, peeking]);
 
-  const handleMouseLeave = useCallback(() => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    if (isLongPress.current) {
+  const onMouseLeave = useCallback(() => {
+    clearHoldTimer();
+    if (peeking) {
+      setPeeking(false);
       setExpanded(false);
-      isLongPress.current = false;
     }
-  }, []);
+  }, [clearHoldTimer, peeking]);
 
-  const handleButtonClick = useCallback((e: React.MouseEvent) => {
-    e.stopPropagation();
+  const onButtonClick = useCallback((event: React.MouseEvent) => {
+    event.stopPropagation();
     setExpanded((prev) => !prev);
   }, []);
 
-  if (!text) return null;
+  if (!text) {
+    return null;
+  }
 
-  const showInteractions = isOverflowing || expanded;
+  const interactive = isOverflowing || expanded;
 
   const content = (
     <ExpandableContent
       ref={contentRef}
       $expanded={expanded}
-      $clickable={showInteractions}
-      // Attach our new hybrid event listeners
-      onMouseDown={showInteractions ? handleMouseDown : undefined}
-      onMouseUp={showInteractions ? handleMouseUp : undefined}
-      onMouseLeave={showInteractions ? handleMouseLeave : undefined}
+      $clickable={interactive}
+      onMouseDown={interactive ? onMouseDown : undefined}
+      onMouseUp={interactive ? onMouseUp : undefined}
+      onMouseLeave={interactive ? onMouseLeave : undefined}
     >
       {text}
     </ExpandableContent>
   );
 
+  let tooltipText;
+  if (!expanded) {
+    tooltipText = (
+      <>
+        {t("notes.clickToExpand", "Click to expand")}
+        <br />
+        <em>{t("notes.holdToPeek", "Hold to peek")}</em>
+      </>
+    );
+  } else if (peeking) {
+    tooltipText = t("notes.releaseToCollapse", "Release to collapse");
+  } else {
+    tooltipText = t("notes.clickToCollapse", "Click to collapse");
+  }
+
   return (
     <div>
-      {showInteractions ? (
+      {interactive ? (
         <OverlayTrigger
           placement="top"
-          overlay={
-            <Tooltip id={`tooltip-${id}`}>
-              {expanded ? (
-                isLongPress ? (
-                  "Release to collapse"
-                ) : (
-                  "Click to collapse"
-                )
-              ) : (
-                <>
-                  Click to expand
-                  <br />
-                  <em>Hold to peek</em>
-                </>
-              )}
-            </Tooltip>
-          }
+          overlay={<Tooltip id={`${id}-expand`}>{tooltipText}</Tooltip>}
         >
           {content}
         </OverlayTrigger>
       ) : (
         content
       )}
-
-      {showInteractions && (
-        <ExpandButton variant="link" size="sm" onClick={handleButtonClick}>
+      {interactive && (
+        <ExpandButton variant="link" size="sm" onClick={onButtonClick}>
           {expanded ? (
             <>
-              Show less <FontAwesomeIcon icon={faChevronUp} />
+              {t("notes.showLess", "Show less")}{" "}
+              <FontAwesomeIcon icon={faChevronUp} />
             </>
           ) : (
             <>
-              Show more <FontAwesomeIcon icon={faChevronDown} />
+              {t("notes.showMore", "Show more")}{" "}
+              <FontAwesomeIcon icon={faChevronDown} />
             </>
           )}
         </ExpandButton>
@@ -248,232 +264,272 @@ const ExpandableCell = ({ text }: { text: string | undefined | null }) => {
   );
 };
 
-const NotesPuzzle = React.memo(
-  ({ puzzle, allTags }: { puzzle: PuzzleType; allTags: TagType[] }) => {
-    const solvedness = computeSolvedness(puzzle);
-    const tagIndex = indexedById(allTags);
-    const puzzleTags = puzzle.tags.map((tagId) => {
-      return tagIndex.get(tagId);
-    });
+const NoteLink = ({ note }: { note: PuzzleNoteContentType }) => {
+  if (!note.externalLinkUrl) {
+    return null;
+  }
+  return (
+    <a target="_blank" href={note.externalLinkUrl} rel="noreferrer noopener">
+      {note.externalLinkText ?? note.externalLinkUrl}
+    </a>
+  );
+};
 
-    const noteRelativeTime = useTracker(() => {
-      return (
-        <RelativeTime
-          date={puzzle.noteUpdateTs}
-          minimumUnit="minute"
-          maxElements={2}
-        />
-      );
-    }, [puzzle.noteUpdateTs]);
-    const note = puzzle.noteContent ?? null;
-
+const NoteUpdatedAt = ({ puzzle }: { puzzle: PuzzleType }) => {
+  const { t } = useTranslation();
+  if (!puzzle.noteUpdateTs) {
     return (
-      <Accordion
-        defaultActiveKey={
-          puzzle.noteUpdateTs ? `puzzle-accordion-${puzzle._id}` : null
-        }
-      >
-        <Accordion.Item eventKey={`puzzle-accordion-${puzzle._id}`}>
-          <Accordion.Header>
-            {solvedness === "solved" ? (
-              <Badge pill bg="success" className="me-2">
-                Solved
-              </Badge>
-            ) : null}
-            <Link
-              to={`../puzzles/${puzzle._id}`}
-              onClick={(e) => e.stopPropagation()}
-            >
-              {puzzle.title}
-            </Link>
-            <span className="ms-2">
-              {puzzle.noteUpdateTs ? (
-                <>: Last updated {noteRelativeTime}</>
-              ) : (
-                <em>: No notes recorded</em>
-              )}
-            </span>
-          </Accordion.Header>
-          <Accordion.Body>
-            {note ? (
-              <AccordionInnerTable
-                striped
-                variant="secondary"
-                responsive
-                hover
-                bordered
-              >
-                <tbody>
-                  <tr>
-                    <td>Flavor text</td>
-                    <td>{note.flavor ? note.flavor : null}</td>
-                  </tr>
-                  <tr>
-                    <td>Who should people contact?</td>
-                    <td>{note.contactPerson ? note.contactPerson : null}</td>
-                  </tr>
-                  <tr>
-                    <td>What&apos;s going on?</td>
-                    <td>{note.summary ? note.summary : null}</td>
-                  </tr>
-                  <tr>
-                    <td>Theories</td>
-                    <td>{note.theories ? note.theories : null}</td>
-                  </tr>
-                  <tr>
-                    <td>Any other solving location?</td>
-                    <td>
-                      {note.externalLinkUrl ? (
-                        <a
-                          target="_blank"
-                          href={note.externalLinkUrl}
-                          rel="noreferrer noopener"
-                        >
-                          {note.externalLinkText ?? note.externalLinkUrl}
-                        </a>
-                      ) : null}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>Tags</td>
-                    <td>
-                      {puzzleTags ? (
-                        <TagList puzzle={puzzle} tags={puzzleTags} />
-                      ) : null}
-                    </td>
-                  </tr>
-                </tbody>
-              </AccordionInnerTable>
+      <Badge bg="danger" pill>
+        {t("notes.neverUpdated", "Never")}
+      </Badge>
+    );
+  }
+  return (
+    <RelativeTime
+      date={puzzle.noteUpdateTs}
+      minimumUnit="minute"
+      maxElements={2}
+    />
+  );
+};
+
+const SolvedBadge = () => {
+  const { t } = useTranslation();
+  return (
+    <Badge pill bg="success" className="me-2">
+      {t("notes.solved", "Solved")}
+    </Badge>
+  );
+};
+
+const stopPropagation = (event: React.MouseEvent) => {
+  event.stopPropagation();
+};
+
+const NotesAccordionItem = ({
+  puzzle,
+  tags,
+}: {
+  puzzle: PuzzleType;
+  tags: TagType[];
+}) => {
+  const { t } = useTranslation();
+  const note = puzzle.noteContent;
+  const eventKey = `puzzle-accordion-${puzzle._id}`;
+
+  return (
+    <Accordion defaultActiveKey={puzzle.noteUpdateTs ? eventKey : null}>
+      <Accordion.Item eventKey={eventKey}>
+        <Accordion.Header>
+          {computeSolvedness(puzzle) === "solved" && <SolvedBadge />}
+          <Link to={`../puzzles/${puzzle._id}`} onClick={stopPropagation}>
+            {puzzle.title}
+          </Link>
+          <span>
+            {puzzle.noteUpdateTs ? (
+              <>
+                : {t("notes.lastUpdated", "Last updated")}{" "}
+                <NoteUpdatedAt puzzle={puzzle} />
+              </>
             ) : (
-              "No notes"
+              <em>: {t("notes.noNotesRecorded", "No notes recorded")}</em>
             )}
-          </Accordion.Body>
-        </Accordion.Item>
-      </Accordion>
-    );
-  },
-);
-
-const PuzzleNotesTable = React.memo(
-  ({ puzzles, allTags }: { puzzles: PuzzleType[]; allTags: TagType[] }) => {
-    // Memoize the tag index so we don't rebuild it for every row
-    const tagIndex = useMemo(() => indexedById(allTags), [allTags]);
-
-    return (
-      // Removed 'responsive' prop to allow sticky header to work against the window scroll
-      <StickyHeaderTable striped bordered hover size="sm">
-        <thead>
-          <tr>
-            <th style={{ width: "140px" }}>Updated</th>
-            <th style={{ width: "20%" }}>Puzzle</th>
-            <th>Summary</th>
-            <th>Theories</th>
-            <th style={{ width: "10%" }}>Contact</th>
-            <th style={{ width: "10%" }}>Link</th>
-            <th style={{ width: "15%" }}>Tags</th>
-          </tr>
-        </thead>
-        <tbody>
-          {puzzles.map((puzzle) => {
-            const solvedness = computeSolvedness(puzzle);
-            const note = puzzle.noteContent;
-            const puzzleTags = puzzle.tags
-              .map((tagId) => tagIndex.get(tagId))
-              .filter(Boolean);
-
-            return (
-              <tr key={puzzle._id}>
-                <td style={{ minWidth: "120px" }}>
-                  {puzzle.noteUpdateTs ? (
-                    <RelativeTime
-                      date={puzzle.noteUpdateTs}
-                      minimumUnit="minute"
-                      maxElements={2}
+          </span>
+        </Accordion.Header>
+        <Accordion.Body>
+          {note ? (
+            <NoteTable striped variant="secondary" responsive hover bordered>
+              <tbody>
+                <tr>
+                  <td>{t("notes.fields.flavor", "Flavor text")}</td>
+                  <td>{note.flavor}</td>
+                </tr>
+                <tr>
+                  <td>
+                    {t(
+                      "notes.fields.contactPerson",
+                      "Who should people contact?",
+                    )}
+                  </td>
+                  <td>{note.contactPerson}</td>
+                </tr>
+                <tr>
+                  <td>{t("notes.fields.summary", "What's going on?")}</td>
+                  <td>{note.summary}</td>
+                </tr>
+                <tr>
+                  <td>{t("notes.fields.theories", "Theories")}</td>
+                  <td>{note.theories}</td>
+                </tr>
+                <tr>
+                  <td>
+                    {t(
+                      "notes.fields.externalLink",
+                      "Any other solving location?",
+                    )}
+                  </td>
+                  <td>
+                    <NoteLink note={note} />
+                  </td>
+                </tr>
+                <tr>
+                  <td>{t("notes.fields.tags", "Tags")}</td>
+                  <td>
+                    <TagList
+                      puzzle={puzzle}
+                      tags={tags}
+                      linkToSearch
+                      popoverRelated={false}
                     />
-                  ) : (
-                    <Badge bg="danger" pill>
-                      Never
-                    </Badge>
-                  )}
-                </td>
-                <td>
-                  {solvedness === "solved" && (
-                    <div className="mb-1">
-                      <Badge pill bg="success">
-                        Solved
-                      </Badge>
-                    </div>
-                  )}
-                  <Link to={`../puzzles/${puzzle._id}`}>{puzzle.title}</Link>
-                </td>
-                <td>
-                  <ExpandableCell text={note?.summary} />
-                </td>
-                <td>
-                  <ExpandableCell text={note?.theories} />
-                </td>
-                <td>{note?.contactPerson}</td>
-                <td>
-                  {note?.externalLinkUrl ? (
-                    <a
-                      target="_blank"
-                      href={note.externalLinkUrl}
-                      rel="noreferrer noopener"
-                    >
-                      {note.externalLinkText ?? note.externalLinkUrl}
-                    </a>
-                  ) : null}
-                </td>
-                <td>
-                  {puzzleTags ? (
-                    <TagList puzzle={puzzle} tags={puzzleTags} />
-                  ) : null}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </StickyHeaderTable>
-    );
-  },
-);
+                  </td>
+                </tr>
+              </tbody>
+            </NoteTable>
+          ) : (
+            t("notes.noNotes", "No notes")
+          )}
+        </Accordion.Body>
+      </Accordion.Item>
+    </Accordion>
+  );
+};
 
-const PuzzlesForTagList = React.memo(
-  ({ puzzles, allTags }: { puzzles: PuzzleType[]; allTags: TagType[] }) => {
-    return (
-      <div>
+const NotesAccordion = ({
+  puzzles,
+  tagIndex,
+}: {
+  puzzles: PuzzleType[];
+  tagIndex: Map<string, TagType>;
+}) => {
+  return (
+    <div>
+      {puzzles.map((puzzle) => (
+        <NotesAccordionItem
+          key={puzzle._id}
+          puzzle={puzzle}
+          tags={tagsForPuzzle(puzzle, tagIndex)}
+        />
+      ))}
+    </div>
+  );
+};
+
+const NotesTable = ({
+  puzzles,
+  tagIndex,
+}: {
+  puzzles: PuzzleType[];
+  tagIndex: Map<string, TagType>;
+}) => {
+  const { t } = useTranslation();
+  return (
+    // Only scrolls sideways on a narrow screen, so wider than that the sticky
+    // header works against the window scroll
+    <StickyHeaderTable striped bordered hover size="sm" responsive="md">
+      <thead>
+        <tr>
+          <NotesTableHeader $width="140px">
+            {t("notes.columns.updated", "Updated")}
+          </NotesTableHeader>
+          <NotesTableHeader $width="20%">
+            {t("notes.columns.puzzle", "Puzzle")}
+          </NotesTableHeader>
+          <th>{t("notes.columns.summary", "Summary")}</th>
+          <th>{t("notes.columns.theories", "Theories")}</th>
+          <NotesTableHeader $width="10%">
+            {t("notes.columns.contact", "Contact")}
+          </NotesTableHeader>
+          <NotesTableHeader $width="10%">
+            {t("notes.columns.link", "Link")}
+          </NotesTableHeader>
+          <NotesTableHeader $width="15%">
+            {t("notes.columns.tags", "Tags")}
+          </NotesTableHeader>
+        </tr>
+      </thead>
+      <tbody>
         {puzzles.map((puzzle) => {
+          const note = puzzle.noteContent;
           return (
-            <NotesPuzzle key={puzzle._id} puzzle={puzzle} allTags={allTags} />
+            <tr key={puzzle._id}>
+              <UpdatedCell>
+                <NoteUpdatedAt puzzle={puzzle} />
+              </UpdatedCell>
+              <td>
+                {computeSolvedness(puzzle) === "solved" && (
+                  <div className="mb-1">
+                    <SolvedBadge />
+                  </div>
+                )}
+                <Link to={`../puzzles/${puzzle._id}`}>{puzzle.title}</Link>
+              </td>
+              <td>
+                <ExpandableCell text={note?.summary} />
+              </td>
+              <td>
+                <ExpandableCell text={note?.theories} />
+              </td>
+              <td>{note?.contactPerson}</td>
+              <td>{note && <NoteLink note={note} />}</td>
+              <td>
+                <TagList
+                  puzzle={puzzle}
+                  tags={tagsForPuzzle(puzzle, tagIndex)}
+                  linkToSearch
+                  popoverRelated={false}
+                />
+              </td>
+            </tr>
           );
         })}
-      </div>
-    );
-  },
-);
+      </tbody>
+    </StickyHeaderTable>
+  );
+};
 
+function tagsForPuzzle(
+  puzzle: PuzzleType,
+  tagIndex: Map<string, TagType>,
+): TagType[] {
+  return puzzle.tags
+    .map((tagId) => tagIndex.get(tagId))
+    .filter((tag): tag is TagType => tag !== undefined);
+}
+
+// Every puzzle's notes (as posted by the sheet-side script), stalest first so
+// the ones needing attention are at the top.
 const NotesPage = () => {
-  const huntId = useParams<{ huntId: string }>().huntId!;
-  const puzzlesLoading = useTypedSubscribe(puzzlesForPuzzleList, {
-    huntId,
-    includeDeleted: true,
+  const huntId = useParams<"huntId">().huntId!;
+  const { t } = useTranslation();
+  const idPrefix = useId();
+
+  useBreadcrumb({
+    title: t("notes.breadcrumbTitle", "Notes"),
+    path: `/hunts/${huntId}/notes`,
   });
 
+  const puzzlesLoading = useTypedSubscribe(puzzlesForPuzzleList, { huntId });
   const loading = puzzlesLoading();
+
   const [viewMode, setViewMode] = useNotesPageViewMode();
   const [showSolved, setShowSolved] = useNotesPageShowSolved();
-  const [searchString, setSearchString] = useState<string>("");
-
-  useBreadcrumb({ title: "Notes", path: `/hunts/${huntId}/notes` });
+  const [searchString, setSearchString] = useState("");
 
   const allPuzzles = useTracker(
     () =>
-      Puzzles.find(
-        { hunt: huntId },
-        { sort: { noteUpdateTs: 1, updatedTimestamp: 1 } },
-      ).fetch(),
-    [huntId],
+      loading
+        ? []
+        : Puzzles.find(
+            { hunt: huntId, kind: { $ne: "whiteboard" } },
+            { sort: { noteUpdateTs: 1, createdAt: 1 } },
+          ).fetch(),
+    [huntId, loading],
   );
+  const allTags = useTracker(
+    () => (loading ? [] : Tags.find({ hunt: huntId }).fetch()),
+    [huntId, loading],
+  );
+  const tagIndex = useMemo(() => indexedById(allTags), [allTags]);
 
   const setShowSolvedString = useCallback(
     (value: string) => {
@@ -483,76 +539,11 @@ const NotesPage = () => {
   );
 
   const setViewModeString = useCallback(
-    (value: string) => {
-      if (value === "list" || value === "table" || value === "fullwidth") {
-        setViewMode(value);
-      }
+    (value: NotesPageViewMode) => {
+      setViewMode(value);
     },
     [setViewMode],
   );
-
-  const allTags = useTracker(
-    () => Tags.find({ hunt: huntId }).fetch(),
-    [huntId],
-  );
-
-  const compileMatcher = useCallback(
-    (searchKeys: string[]): ((p: PuzzleType) => boolean) => {
-      const tagNames: Record<string, string> = {};
-      allTags.forEach((t) => {
-        tagNames[t._id] = t.name.toLowerCase();
-      });
-      const lowerSearchKeys = searchKeys.map((key) => key.toLowerCase());
-      return function (puzzle) {
-        const titleWords = puzzle.title.toLowerCase().split(" ");
-        return lowerSearchKeys.every((key) => {
-          if (titleWords.some((word) => word.startsWith(key))) {
-            return true;
-          }
-
-          if (
-            puzzle.answers.some((answer) => {
-              return answer.toLowerCase().includes(key);
-            })
-          ) {
-            return true;
-          }
-
-          const tagMatch = puzzle.tags.some((tagId) => {
-            const tagName = tagNames[tagId];
-            return tagName?.includes(key);
-          });
-
-          if (tagMatch) {
-            return true;
-          }
-
-          return false;
-        });
-      };
-    },
-    [allTags],
-  );
-
-  const puzzlesMatchingSearchString = useCallback(
-    (puzzles: PuzzleType[]): PuzzleType[] => {
-      const searchKeys = searchString.split(" ");
-      if (searchKeys.length === 1 && searchKeys[0] === "") {
-        return puzzles;
-      } else {
-        const searchKeysWithEmptyKeysRemoved = searchKeys.filter((key) => {
-          return key.length > 0;
-        });
-        const isInteresting = compileMatcher(searchKeysWithEmptyKeysRemoved);
-        return puzzles.filter(isInteresting);
-      }
-    },
-    [searchString, compileMatcher],
-  );
-
-  const matchingSearch = puzzlesMatchingSearchString(allPuzzles);
-
-  const searchBarRef = useRef<HTMLInputElement>(null);
 
   const onSearchStringChange: NonNullable<FormControlProps["onChange"]> =
     useCallback((e) => {
@@ -563,48 +554,36 @@ const NotesPage = () => {
     setSearchString("");
   }, []);
 
-  const renderList = useCallback(
-    (showPuzzles: PuzzleType[]) => {
-      if (viewMode === "table" || viewMode === "fullwidth") {
-        return <PuzzleNotesTable puzzles={showPuzzles} allTags={allTags} />;
-      }
-      return <PuzzlesForTagList puzzles={showPuzzles} allTags={allTags} />;
-    },
-    [allTags, viewMode],
+  const tagSynonyms = useTagSynonyms();
+  const shownPuzzles = useMemo(
+    () =>
+      puzzlesMatchingSolvedFilter(
+        puzzlesMatchingSearchString(
+          allPuzzles,
+          allTags,
+          searchString,
+          undefined,
+          tagSynonyms,
+        ),
+        showSolved,
+      ),
+    [allPuzzles, allTags, searchString, showSolved, tagSynonyms],
   );
 
-  const puzzlesMatchingSolvedFilter = useCallback(
-    (puzzles: PuzzleType[]): PuzzleType[] => {
-      if (showSolved) {
-        return puzzles;
-      } else {
-        return puzzles.filter((puzzle) => {
-          const solvedness = computeSolvedness(puzzle);
-          return solvedness !== "solved";
-        });
-      }
-    },
-    [showSolved],
-  );
+  if (loading) {
+    return <span>{t("common.loading", "loading")}...</span>;
+  }
 
-  const matchingSearchAndSolved = puzzlesMatchingSolvedFilter(matchingSearch);
-
-  const filterMessage = `Showing ${matchingSearchAndSolved.length} of ${allPuzzles.length} items`;
-  const idPrefix = useId();
-
-  return loading ? (
-    <span>loading...</span>
-  ) : (
+  return (
     <Container fluid={viewMode === "fullwidth"}>
-      <h1>Notes</h1>
+      <h1>{t("notes.title", "Notes")}</h1>
       <ControlsContainer>
         <FormGroup>
-          <FormLabel>Puzzles</FormLabel>
+          <FormLabel>{t("notes.puzzlesLabel", "Puzzles")}</FormLabel>
           <ButtonToolbar>
-            <StyledToggleButtonGroup
+            <ResponsiveToggleButtonGroup
               type="radio"
-              name="show-solved"
-              defaultValue="show"
+              name="notes-show-solved"
               value={showSolved ? "show" : "hide"}
               onChange={setShowSolvedString}
             >
@@ -613,26 +592,25 @@ const NotesPage = () => {
                 variant="outline-info"
                 value="hide"
               >
-                ⚪️ Unsolved
+                {t("notes.unsolvedOnly", "Unsolved")}
               </ToggleButton>
               <ToggleButton
                 id={`${idPrefix}-solved-show-button`}
                 variant="outline-info"
                 value="show"
               >
-                🌏 All
+                {t("notes.allPuzzles", "All")}
               </ToggleButton>
-            </StyledToggleButtonGroup>
+            </ResponsiveToggleButtonGroup>
           </ButtonToolbar>
         </FormGroup>
 
         <FormGroup>
-          <FormLabel>View</FormLabel>
+          <FormLabel>{t("notes.viewLabel", "View")}</FormLabel>
           <ButtonToolbar>
-            <StyledToggleButtonGroup
+            <ResponsiveToggleButtonGroup
               type="radio"
-              name="view-mode"
-              defaultValue="list"
+              name="notes-view-mode"
               value={viewMode}
               onChange={setViewModeString}
             >
@@ -641,35 +619,38 @@ const NotesPage = () => {
                 variant="outline-info"
                 value="list"
               >
-                <FontAwesomeIcon icon={faList} /> List
+                <FontAwesomeIcon icon={faList} /> {t("notes.viewList", "List")}
               </ToggleButton>
               <ToggleButton
                 id={`${idPrefix}-view-table-button`}
                 variant="outline-info"
                 value="table"
               >
-                <FontAwesomeIcon icon={faTable} /> Table
+                <FontAwesomeIcon icon={faTable} />{" "}
+                {t("notes.viewTable", "Table")}
               </ToggleButton>
               <ToggleButton
-                id={`${idPrefix}-view-full-width-table-button`}
+                id={`${idPrefix}-view-full-width-button`}
                 variant="outline-info"
                 value="fullwidth"
               >
-                <FontAwesomeIcon icon={faArrowsLeftRight} /> Full width
+                <FontAwesomeIcon icon={faArrowsLeftRight} />{" "}
+                {t("notes.viewFullWidth", "Full width")}
               </ToggleButton>
-            </StyledToggleButtonGroup>
+            </ResponsiveToggleButtonGroup>
           </ButtonToolbar>
         </FormGroup>
 
-        <SearchFormGroup>
-          <FormLabel>Search</FormLabel>
+        <SearchFormGroup controlId={`${idPrefix}-notes-search`}>
+          <FormLabel>{t("common.search", "Search")}</FormLabel>
           <InputGroup>
             <FormControl
-              id={`${idPrefix}-jr-puzzle-search`}
               as="input"
               type="text"
-              ref={searchBarRef}
-              placeholder="Filter by title, answer, or tag"
+              placeholder={t(
+                "notes.filterByPlaceholder",
+                "Filter by title, answer, or tag",
+              )}
               value={searchString}
               onChange={onSearchStringChange}
             />
@@ -680,11 +661,23 @@ const NotesPage = () => {
         </SearchFormGroup>
       </ControlsContainer>
 
-      <PuzzleListToolbar>
-        <div />
-        <div>{filterMessage}</div>
-      </PuzzleListToolbar>
-      {!loading && renderList(matchingSearchAndSolved)}
+      <NotesToolbar>
+        <div>
+          {t(
+            "notes.filteredPuzzleCountMessage",
+            "Showing {{retainedCount}} of {{allPuzzlesCount}} items",
+            {
+              retainedCount: shownPuzzles.length,
+              allPuzzlesCount: allPuzzles.length,
+            },
+          )}
+        </div>
+      </NotesToolbar>
+      {viewMode === "list" ? (
+        <NotesAccordion puzzles={shownPuzzles} tagIndex={tagIndex} />
+      ) : (
+        <NotesTable puzzles={shownPuzzles} tagIndex={tagIndex} />
+      )}
     </Container>
   );
 };

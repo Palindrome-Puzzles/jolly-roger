@@ -1,14 +1,36 @@
-import React from "react";
+import React, { useCallback, useState } from "react";
 import styled, { css } from "styled-components";
 import { getAvatarCdnUrl } from "../../lib/discord";
 import type { DiscordAccountType } from "../../lib/models/DiscordAccount";
-import type { Theme } from "../theme";
+import { getCustomAvatarUrl } from "../avatarUtils";
+import useS3ImageBucketConfigured from "../hooks/useS3ImageBucketConfigured";
 
 const AvatarImg = styled.img`
   display: block;
   width: 100%;
   height: 100%;
+  object-fit: cover;
 `;
+
+const CustomAvatarInner = ({
+  displayName,
+  url,
+  fallback,
+}: {
+  displayName?: string;
+  url: string;
+  fallback: React.ReactNode;
+}) => {
+  const [failed, setFailed] = React.useState(false);
+  const onError = React.useCallback(() => setFailed(true), []);
+
+  if (failed) {
+    return fallback;
+  }
+
+  const alt = `${displayName ?? "Anonymous user"}'s avatar`;
+  return <AvatarImg alt={alt} src={url} onError={onError} />;
+};
 
 const DiscordAvatarInner = ({
   size,
@@ -21,7 +43,7 @@ const DiscordAvatarInner = ({
   discordAccount: DiscordAccountType;
   onError: () => void;
 }) => {
-  const urls = Array.from(Array(3), (_, i) =>
+  const urls = Array.from({ length: 3 }, (_, i) =>
     getAvatarCdnUrl(discordAccount, (i + 1) * size),
   );
   if (urls.some((url) => !url)) {
@@ -34,7 +56,7 @@ const DiscordAvatarInner = ({
   );
 };
 
-const AvatarInitial = styled.div<{ theme: Theme }>`
+const AvatarInitial = styled.div`
   width: 100%;
   height: 100%;
   display: flex;
@@ -44,6 +66,41 @@ const AvatarInitial = styled.div<{ theme: Theme }>`
   background-color: ${({ theme }) => theme.colors.avatarInitialBackground};
 `;
 
+// Based on Sasha Trubetskoy's List of 20 Simple, Distinct Colors
+// https://sashamaps.net/docs/resources/20-colors/
+const palette: [string, string][] = [
+  ["#e6194B", "#ffffff"],
+  ["#3cb44b", "#ffffff"],
+  ["#ffe119", "#000000"],
+  ["#4363d8", "#ffffff"],
+  ["#f58231", "#ffffff"],
+  ["#911eb4", "#ffffff"],
+  ["#42d4f4", "#000000"],
+  ["#f032e6", "#ffffff"],
+  ["#bfef45", "#000000"],
+  ["#fabed4", "#000000"],
+  ["#469990", "#ffffff"],
+  ["#dcbeff", "#000000"],
+  ["#9A6324", "#ffffff"],
+  ["#000000", "#ffffff"],
+  ["#800000", "#ffffff"],
+  ["#aaffc3", "#000000"],
+  ["#808000", "#ffffff"],
+  ["#ffd8b1", "#000000"],
+  ["#000075", "#ffffff"],
+  ["#a9a9a9", "#ffffff"],
+];
+
+// A user's consistent background and text colours, for their fallback avatar
+// and anywhere else they need a colour of their own (their whiteboard cursor).
+export function userColors(_id: string | undefined): [string, string] {
+  const idSum = Array.from(_id ?? "").reduce(
+    (t, c) => t + c.codePointAt(0)!,
+    0,
+  );
+  return palette[Math.abs(idSum) % palette.length]!;
+}
+
 const DefaultAvatarInner = ({
   _id,
   displayName,
@@ -51,39 +108,10 @@ const DefaultAvatarInner = ({
   _id?: string;
   displayName?: string;
 }) => {
-  // Based on Sasha Trubetskoy's List of 20 Simple, Distinct Colors
-  // https://sashamaps.net/docs/resources/20-colors/
-  const palette = [
-    ["#e6194B", "#ffffff"],
-    ["#3cb44b", "#ffffff"],
-    ["#ffe119", "#000000"],
-    ["#4363d8", "#ffffff"],
-    ["#f58231", "#ffffff"],
-    ["#911eb4", "#ffffff"],
-    ["#42d4f4", "#000000"],
-    ["#f032e6", "#ffffff"],
-    ["#bfef45", "#000000"],
-    ["#fabed4", "#000000"],
-    ["#469990", "#ffffff"],
-    ["#dcbeff", "#000000"],
-    ["#9A6324", "#ffffff"],
-    ["#000000", "#ffffff"],
-    ["#800000", "#ffffff"],
-    ["#aaffc3", "#000000"],
-    ["#808000", "#ffffff"],
-    ["#ffd8b1", "#000000"],
-    ["#000075", "#ffffff"],
-    ["#a9a9a9", "#ffffff"],
-  ];
   const initial = displayName
     ? displayName.trim().slice(0, 1).toUpperCase()
     : "?";
-  const idSum = Array.from(_id ?? "").reduce(
-    (t, c) => t + c.codePointAt(0)!,
-    0,
-  );
-  const [circleColor, initialColor] =
-    palette[Math.abs(idSum) % palette.length]!;
+  const [circleColor, initialColor] = userColors(_id);
   const style = { backgroundColor: circleColor, color: initialColor };
   return <AvatarInitial style={style}>{initial}</AvatarInitial>;
 };
@@ -93,7 +121,6 @@ const AvatarContainer = styled.div<{
   $inline: boolean;
   $isSelf: boolean;
   $rounded: boolean;
-  theme: Theme;
 }>`
   width: ${({ $size }) => $size}px;
   height: ${({ $size }) => $size}px;
@@ -120,6 +147,7 @@ const Avatar = React.memo(
     _id,
     displayName,
     discordAccount,
+    customAvatar,
     className,
     isSelf = false,
     rounded = false,
@@ -129,25 +157,43 @@ const Avatar = React.memo(
     _id?: string; // hashed to produce a globally consistant background color for the fallback avatar
     displayName?: string;
     discordAccount?: DiscordAccountType;
+    customAvatar?: string;
     className?: string;
     isSelf?: boolean;
     rounded?: boolean;
   }) => {
-    const [imgFailed, setImgFailed] = React.useState(false);
+    const { urlPrefix } = useS3ImageBucketConfigured();
+    const customAvatarUrl = getCustomAvatarUrl(urlPrefix, _id, customAvatar);
 
-    const showDiscordAvatar =
-      discordAccount && getAvatarCdnUrl(discordAccount) && !imgFailed;
+    // A Discord avatar that fails to load (the CDN URL has gone stale) falls
+    // back to the initial
+    const [imageFailed, setImageFailed] = useState(false);
+    const onImageError = useCallback(() => {
+      setImageFailed(true);
+    }, []);
+    const defaultContent =
+      discordAccount && getAvatarCdnUrl(discordAccount) && !imageFailed ? (
+        <DiscordAvatarInner
+          size={size}
+          displayName={displayName}
+          discordAccount={discordAccount}
+          onError={onImageError}
+        />
+      ) : (
+        <DefaultAvatarInner _id={_id} displayName={displayName} />
+      );
 
-    const content = showDiscordAvatar ? (
-      <DiscordAvatarInner
-        size={size}
+    const content = customAvatarUrl ? (
+      <CustomAvatarInner
+        key={customAvatarUrl}
         displayName={displayName}
-        discordAccount={discordAccount}
-        onError={() => setImgFailed(true)}
+        url={customAvatarUrl}
+        fallback={defaultContent}
       />
     ) : (
-      <DefaultAvatarInner _id={_id} displayName={displayName} />
+      defaultContent
     );
+
     return (
       <AvatarContainer
         className={className}

@@ -1,13 +1,21 @@
-import { faMicrophoneAlt } from "@fortawesome/free-solid-svg-icons";
+import { faMicrophoneAlt } from "@fortawesome/free-solid-svg-icons/faMicrophoneAlt";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import Toast from "react-bootstrap/Toast";
-import styled from "styled-components";
-import { calendarTimeFormat } from "../../lib/calendarTimeFormat";
-import type { Theme } from "../theme";
+import { useTranslation } from "react-i18next";
+import styled, { css } from "styled-components";
+import CalendarTime from "./CalendarTime";
 import Markdown from "./Markdown";
 
 const StyledNotificationTimestamp = styled.small`
   text-align: end;
+`;
+
+const StyledToast = styled(Toast)`
+  ${({ theme }) => css`
+    background-color: ${theme.colors.announcementToastBackground};
+    color: ${theme.colors.announcementToastText};
+    border: 1px solid ${theme.colors.announcementToastBorder};
+  `}
 `;
 
 const AnnouncementToast = ({
@@ -16,41 +24,32 @@ const AnnouncementToast = ({
   createdAt,
   onClose,
   className,
-  theme,
 }: {
   displayName: string;
   message: string;
   createdAt: Date;
   onClose?: () => void;
   className?: string;
-  theme: Theme;
 }) => {
+  const { t } = useTranslation();
+
   return (
-    <Toast
-      className={className}
-      onClose={onClose}
-      style={{
-        backgroundColor: theme.colors.announcementToastBackground,
-        color: theme.colors.announcementToastText,
-        border: `1px solid ${theme.colors.announcementToastBorder}`,
-      }}
-    >
+    <StyledToast className={className} onClose={onClose}>
       <Toast.Header closeButton={!!onClose}>
-        <FontAwesomeIcon
-          icon={faMicrophoneAlt}
-          style={{
-            marginRight: ".4em",
-          }}
-        />
-        <strong className="me-auto">Announcement from {displayName}</strong>
+        <FontAwesomeIcon icon={faMicrophoneAlt} className="me-2" />
+        <strong className="me-auto">
+          {t("announcements.heading", "Announcement from {{name}}", {
+            name: displayName,
+          })}
+        </strong>
         <StyledNotificationTimestamp>
-          {calendarTimeFormat(createdAt)}
+          <CalendarTime date={createdAt} />
         </StyledNotificationTimestamp>
       </Toast.Header>
       <Toast.Body>
         <Markdown text={message} />
       </Toast.Body>
-    </Toast>
+    </StyledToast>
   );
 };
 

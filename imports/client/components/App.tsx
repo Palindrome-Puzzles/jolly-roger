@@ -3,8 +3,6 @@ import { useTracker } from "meteor/react-meteor-data";
 import Bugsnag from "@bugsnag/js";
 import { faExclamationTriangle } from "@fortawesome/free-solid-svg-icons/faExclamationTriangle";
 import { faMoon } from "@fortawesome/free-solid-svg-icons/faMoon";
-import { faPencilAlt } from "@fortawesome/free-solid-svg-icons/faPencilAlt";
-import { faStar } from "@fortawesome/free-solid-svg-icons/faStar";
 import { faSun } from "@fortawesome/free-solid-svg-icons/faSun";
 import { faUser } from "@fortawesome/free-solid-svg-icons/faUser";
 import { faWandMagicSparkles } from "@fortawesome/free-solid-svg-icons/faWandMagicSparkles";
@@ -25,8 +23,8 @@ import NavItem from "react-bootstrap/NavItem";
 import NavLink from "react-bootstrap/NavLink";
 import type { FallbackProps } from "react-error-boundary";
 import { ErrorBoundary as ReactErrorBoundary } from "react-error-boundary";
-import * as RRBS from "react-router-bootstrap";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { Link, useNavigate, useParams } from "react-router";
 import type { StackFrame } from "stacktrace-js";
 import StackTrace from "stacktrace-js";
 import styled, { css, useTheme } from "styled-components";
@@ -34,16 +32,19 @@ import isAdmin from "../../lib/isAdmin";
 import Hunts from "../../lib/models/Hunts";
 import { userMayWritePuzzlesForHunt } from "../../lib/permission_stubs";
 import { useBreadcrumbItems } from "../hooks/breadcrumb";
-import {
-  type AppThemeState,
-  useAppThemeState,
-  useOperatorActionsHiddenForHunt,
-} from "../hooks/persisted-state";
+import { type AppThemeState, useAppThemeState } from "../hooks/persisted-state";
 import lookupUrl from "../lookupUrl";
+import CallChip from "./CallChip";
 import ConnectionStatus from "./ConnectionStatus";
 import HuntNav from "./HuntNav";
+import {
+  UnlinkedServicesBadge,
+  UnlinkedServicesDot,
+  useUnlinkedServices,
+} from "./LinkAccountsNudge";
 import Loading from "./Loading";
 import NotificationCenter from "./NotificationCenter";
+import OperatorModeMenuItem from "./OperatorModeMenuItem";
 import { NavBarHeight } from "./styling/constants";
 import { mediaBreakpointDown } from "./styling/responsive";
 
@@ -126,25 +127,28 @@ const ErrorFallback = ({
   error,
   clearError,
 }: {
-  error: Error;
+  error: unknown;
   clearError: () => void;
 }) => {
   const [frames, setFrames] = useState<StackFrame[] | undefined>(undefined);
 
   useEffect(() => {
     void (async () => {
-      setFrames(await StackTrace.fromError(error));
+      if (error instanceof Error) {
+        setFrames(await StackTrace.fromError(error));
+      }
     })();
   }, [error]);
 
   const navigate = useNavigate();
-  const goBack = useCallback(() => navigate(-1), [navigate]);
+  const goBack = useCallback(() => {
+    void navigate(-1);
+  }, [navigate]);
   return (
     <Container>
       <Alert variant="danger">
         <Alert.Heading>
-          <FontAwesomeIcon icon={faExclamationTriangle} fixedWidth /> Something
-          went wrong
+          <FontAwesomeIcon icon={faExclamationTriangle} /> Something went wrong
         </Alert.Heading>
 
         <p>
@@ -158,12 +162,10 @@ const ErrorFallback = ({
         </p>
 
         <pre>
+          {error instanceof Error ? error.message : String(error)}
+          {"\n"}
           {frames ? (
-            <>
-              {error.message}
-              {"\n"}
-              {frames.map((f) => `    ${f.toString()}`).join("\n")}
-            </>
+            frames.map((f) => `    ${f.toString()}`).join("\n")
           ) : (
             <Loading inline />
           )}
@@ -214,8 +216,8 @@ const AppNavbar = ({
     () => (huntId ? Hunts.findOne(huntId) : undefined),
     [huntId],
   );
-  const canAdd = useTracker(
-    () => (hunt ? userMayWritePuzzlesForHunt(Meteor.user(), hunt) : false),
+  const canSwitchOperatorMode = useTracker(
+    () => userMayWritePuzzlesForHunt(Meteor.user(), hunt),
     [hunt],
   );
 
@@ -234,7 +236,9 @@ const AppNavbar = ({
   const navigate = useNavigate();
   const logout = useCallback(() => {
     // Logout, then immediately redirect to the login page
-    Meteor.logout(() => navigate("/login", { replace: true }));
+    Meteor.logout(() => {
+      void navigate("/login", { replace: true });
+    });
   }, [navigate]);
 
   const crumbs = useBreadcrumbItems();
@@ -283,16 +287,14 @@ const AppNavbar = ({
   const setDarkMode = useCallback(() => {
     setAppTheme("dark");
   }, [setAppTheme]);
+  const { t, i18n } = useTranslation();
+  const changeLanguage = (lng: string) => {
+    void i18n.changeLanguage(lng);
+  };
+
+  const unlinked = useUnlinkedServices();
 
   const theme = useTheme();
-
-  const [operatorActionsHidden, setOperatorActionsHidden] =
-    useOperatorActionsHiddenForHunt(huntId ?? "");
-
-  const toggleOperatorMode = useCallback(() => {
-    setOperatorActionsHidden(!operatorActionsHidden);
-  }, [operatorActionsHidden, setOperatorActionsHidden]);
-
   return (
     <NavbarInset
       variant="light"
@@ -318,71 +320,74 @@ const AppNavbar = ({
         </HuntNavWrapper>
       )}
       <Nav className="ml-auto">
+        <CallChip />
         <Dropdown as={NavItem}>
           <DropdownToggle as={NavLink}>
             <FontAwesomeIcon icon={faUser} />{" "}
-            <NavUsername>{displayName}</NavUsername>
+            <NavUsername>{displayName}</NavUsername>{" "}
+            <UnlinkedServicesBadge missing={unlinked} />
           </DropdownToggle>
           <DropdownMenu align="end">
-            <RRBS.LinkContainer to={`/users/${userId}`}>
-              <DropdownItem eventKey="1">My profile</DropdownItem>
-            </RRBS.LinkContainer>
+            <DropdownItem as={Link} to={`/users/${userId}`} eventKey="1">
+              {t("navigation.myProfile", "My profile")}
+              {unlinked.length > 0 ? <UnlinkedServicesDot /> : null}
+            </DropdownItem>
+            <DropdownItem as={Link} to="/history" eventKey="5">
+              {t("navigation.myPuzzleHistory", "My puzzle history")}
+            </DropdownItem>
             <DropdownItem
               eventKey="2"
               href="https://github.com/deathandmayhem/jolly-roger/issues"
               target="_blank"
               rel="noopener noreferrer"
             >
-              Report an issue
+              {t("navigation.reportAnIssue", "Report an issue")}
             </DropdownItem>
             {userIsAdmin ? (
-              <RRBS.LinkContainer to="/setup">
-                <DropdownItem eventKey="4">Server setup</DropdownItem>
-              </RRBS.LinkContainer>
+              <DropdownItem as={Link} to="/setup" eventKey="4">
+                {t("navigation.serverSetup", "Server setup")}
+              </DropdownItem>
             ) : undefined}
             <DropdownItem eventKey="3" onClick={logout}>
-              Sign out
+              {t("navigation.signOut", "Sign out")}
             </DropdownItem>
-            <DropdownHeader>Theme</DropdownHeader>
+            <Dropdown.Divider />
+            <DropdownHeader>
+              {t("navigation.theme.header", "Theme")}
+            </DropdownHeader>
             <DropdownItem onClick={setAutoMode} active={appTheme === "auto"}>
-              <FontAwesomeIcon icon={faWandMagicSparkles} fixedWidth /> Auto
+              <FontAwesomeIcon icon={faWandMagicSparkles} />{" "}
+              {t("navigation.theme.auto", "Auto")}
             </DropdownItem>
             <DropdownItem onClick={setLightMode} active={appTheme === "light"}>
-              <FontAwesomeIcon icon={faSun} fixedWidth /> Light mode
+              <FontAwesomeIcon icon={faSun} />{" "}
+              {t("navigation.theme.light", "Light mode")}
             </DropdownItem>
             <DropdownItem onClick={setDarkMode} active={appTheme === "dark"}>
-              <FontAwesomeIcon icon={faMoon} fixedWidth /> Dark mode
+              <FontAwesomeIcon icon={faMoon} />{" "}
+              {t("navigation.theme.dark", "Dark mode")}
             </DropdownItem>
-            {huntId && canAdd && (
+            <Dropdown.Divider />
+            <DropdownHeader>
+              {t("navigation.language", "Language")}
+            </DropdownHeader>
+            <DropdownItem
+              onClick={() => changeLanguage("en")}
+              active={i18n.resolvedLanguage === "en"}
+            >
+              English
+            </DropdownItem>
+            <DropdownItem
+              onClick={() => changeLanguage("zh")}
+              active={i18n.resolvedLanguage === "zh"}
+            >
+              中文
+            </DropdownItem>
+            {huntId && canSwitchOperatorMode && (
               <>
                 <Dropdown.Divider />
-                <DropdownHeader>{hunt.name}</DropdownHeader>
-                <DropdownItem
-                  onClick={toggleOperatorMode}
-                  className="d-flex align-items-center"
-                >
-                  <FontAwesomeIcon
-                    icon={operatorActionsHidden ? faStar : faPencilAlt}
-                    fixedWidth
-                    className="me-2"
-                    style={{ fontSize: "1.1rem" }}
-                  />
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      lineHeight: "1.2",
-                    }}
-                  >
-                    <span>
-                      Switch to {operatorActionsHidden ? "Deputy" : "Solver"}
-                    </span>
-                    <span className="text-muted" style={{ fontSize: "0.7rem" }}>
-                      Currently in {operatorActionsHidden ? "Solver" : "Deputy"}{" "}
-                      mode
-                    </span>
-                  </div>
-                </DropdownItem>
+                <DropdownHeader>{hunt?.name}</DropdownHeader>
+                <OperatorModeMenuItem huntId={huntId} />
               </>
             )}
           </DropdownMenu>

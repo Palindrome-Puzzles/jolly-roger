@@ -5,9 +5,10 @@ import { useCallback, useId, useState } from "react";
 import Alert from "react-bootstrap/Alert";
 import Button from "react-bootstrap/Button";
 import Form from "react-bootstrap/Form";
-import { useParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { useParams } from "react-router";
 import ReactTextareaAutosize from "react-textarea-autosize";
-import styled, { useTheme } from "styled-components";
+import styled from "styled-components";
 import Announcements from "../../lib/models/Announcements";
 import Hunts from "../../lib/models/Hunts";
 import { userMayAddAnnouncementToHunt } from "../../lib/permission_stubs";
@@ -41,11 +42,11 @@ const AnnouncementFormInput = ({
   huntId: string;
   selfDisplayName: string;
 }) => {
-  const [message, setMessage] = useState<string>("");
-  const [submitState, setSubmitState] = useState<AnnouncementFormSubmitState>(
+  const [message, setMessage] = useState("");
+  const [submitState, setSubmitState] = useState(
     AnnouncementFormSubmitState.IDLE,
   );
-  const [errorMessage, setErrorMessage] = useState<string>("");
+  const [errorMessage, setErrorMessage] = useState("");
 
   const onMessageChanged = useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -72,7 +73,7 @@ const AnnouncementFormInput = ({
 
   const disabled = submitState === AnnouncementFormSubmitState.SUBMITTING;
   const id = useId();
-  const theme = useTheme();
+  const { t } = useTranslation();
 
   return (
     <BoundedForm>
@@ -84,13 +85,16 @@ const AnnouncementFormInput = ({
           className="mb-2"
           displayName={`${selfDisplayName} (preview)`}
           message={message}
+          // oxlint-disable-next-line react/purity -- the preview is stamped with the current time
           createdAt={new Date()}
-          theme={theme}
         />
       )}
       <Form.Group className="mb-2" controlId={id}>
         <Form.Label>
-          Write an announcement: (try to keep it brief and on-point)
+          {t(
+            "announcements.writeAnAnnouncement",
+            "Write an announcement: (try to keep it brief and on-point)",
+          )}
         </Form.Label>
         <ReactTextareaAutosize
           id={id}
@@ -109,7 +113,7 @@ const AnnouncementFormInput = ({
           disabled={disabled}
           onClick={postAnnouncementCb}
         >
-          Send
+          {t("announcements.send", "Send")}
         </Button>
       </ActionButtonRow>
     </BoundedForm>
@@ -118,9 +122,10 @@ const AnnouncementFormInput = ({
 
 const AnnouncementsPage = () => {
   const huntId = useParams<"huntId">().huntId!;
-  const theme = useTheme();
+  const { t } = useTranslation();
+
   useBreadcrumb({
-    title: "Announcements",
+    title: t("announcements.breadcrumbTitle", "Announcements"),
     path: `/hunts/${huntId}/announcements`,
   });
 
@@ -153,12 +158,12 @@ const AnnouncementsPage = () => {
   );
 
   if (loading) {
-    return <div>loading...</div>;
+    return <div>{t("common.loading", "loading")}...</div>;
   }
 
   return (
     <div>
-      <h1>Announcements</h1>
+      <h1>{t("announcements.title", "Announcements")}</h1>
       {canCreateAnnouncements && (
         <AnnouncementFormInput
           huntId={huntId}
@@ -176,7 +181,6 @@ const AnnouncementsPage = () => {
               createdAt={announcement.createdAt}
               displayName={displayNames.get(announcement.createdBy) ?? "???"}
               message={announcement.message}
-              theme={theme}
             />
           );
         })}

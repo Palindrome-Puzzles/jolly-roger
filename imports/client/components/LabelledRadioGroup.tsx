@@ -27,7 +27,7 @@ const LabelledRadio = ({
 }: {
   group: string;
   value: string;
-  label: string | Element;
+  label: React.ReactNode;
   defaultChecked: boolean;
   onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
 }) => {
@@ -40,7 +40,7 @@ const LabelledRadio = ({
         name={group}
         onChange={onChange}
         value={value}
-        defaultChecked={!!defaultChecked}
+        defaultChecked={defaultChecked}
       />
       {label}
     </RadioLabel>
@@ -55,12 +55,12 @@ const LabelledRadioGroup = ({
   help,
 }: {
   header: string;
-  options: { label: string; value: string }[];
+  options: { label: React.ReactNode; value: string }[];
   onChange: (value: string) => void;
   initialValue: string;
   help: string;
 }) => {
-  const [value, setValue] = useState<string>(initialValue);
+  const [value, setValue] = useState(initialValue);
   const group = useId();
 
   const onValueChanged = useCallback(

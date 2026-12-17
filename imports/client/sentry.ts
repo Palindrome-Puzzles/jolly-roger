@@ -6,13 +6,14 @@ import {
   matchRoutes,
   useLocation,
   useNavigationType,
-} from "react-router-dom";
+} from "react-router";
+import { scrubTelemetry } from "../lib/scrubTelemetry";
 
 if (__meteor_runtime_config__.sentryDsn) {
   Sentry.init({
     dsn: __meteor_runtime_config__.sentryDsn,
     integrations: [
-      Sentry.reactRouterV6BrowserTracingIntegration({
+      Sentry.reactRouterBrowserTracingIntegration({
         useEffect,
         useLocation,
         useNavigationType,
@@ -20,8 +21,14 @@ if (__meteor_runtime_config__.sentryDsn) {
         matchRoutes,
       }),
     ],
-    tracesSampleRate: 1.0,
+    // Every trace counts against the service's quota, so production sends
+    // a sample
+    tracesSampleRate: Meteor.isProduction ? 0.1 : 1,
     release: Meteor.gitCommitHash,
     environment: Meteor.isDevelopment ? "development" : "production",
+    // Page loads are named after the raw path, which for account and
+    // invitation links includes the token
+    beforeSend: scrubTelemetry,
+    beforeSendTransaction: scrubTelemetry,
   });
 }

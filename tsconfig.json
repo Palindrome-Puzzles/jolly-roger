@@ -6,6 +6,7 @@
     "lib": ["esnext", "dom"],
     "jsx": "react-jsx",
     "noEmit": true,
+    "allowImportingTsExtensions": true,
 
     /* Strict Type-Checking Options */
     "strict": true,
@@ -22,20 +23,22 @@
     "noUncheckedIndexedAccess": true,
 
     /* Module Resolution Options */
-    "moduleResolution": "node",
+    "moduleResolution": "bundler",
     "resolveJsonModule": true,
     "types": ["node", "mocha"],
     "esModuleInterop": true,
     "preserveSymlinks": true,
     "paths": {
-      "meteor/*": ["./.meteor/local/types/packages.d.ts"]
+      "meteor/*": ["./.meteor/types/packages/*"]
     }
   },
-  "exclude": [
-    "./.meteor/local/build/**",
-    "./.meteor/local/bundler-cache/**",
-    "./packages/**",
-    "./eslint.config.mts",
-    "./eslint/**"
+  // Code lives in the referenced projects, which means that plain `tsc` doesn't
+  // check anything - use `tsc -b` to traverse into references.
+  "files": [],
+  // First project that includes a file wins, so strictest project first
+  "references": [
+    { "path": "./tsconfig.client.json" },
+    { "path": "./tsconfig.server.json" },
+    { "path": "./tsconfig.tests.json" }
   ]
 }

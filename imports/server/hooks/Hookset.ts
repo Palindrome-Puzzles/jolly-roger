@@ -41,17 +41,13 @@ interface Hookset {
   // user or e.g. in response to a guess transitioning state).
   onChatMessageCreated?: (chatMessageId: string) => void | Promise<void>;
 
-  // Triggered when a tag is added to a puzzle
-  onAddPuzzleTag?: (
+  // Triggered when a tag is added to a puzzle through addPuzzleTag (the
+  // inline tag editor and the tag manager). Tags set through the puzzle
+  // edit form or at creation do not fire this.
+  onPuzzleTagAdded?: (
     puzzleId: string,
     tagId: string,
-    adderId: string,
-  ) => void | Promise<void>;
-
-  // Triggered when a tag is removed from a puzzle
-  onRemovePuzzleTag?: (
-    puzzleId: string,
-    tagName: string,
+    addingUserId: string,
   ) => void | Promise<void>;
 }
 

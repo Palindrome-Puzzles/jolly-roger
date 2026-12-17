@@ -1,8 +1,8 @@
 import { z } from "zod";
-import { answer, foreignKey, nonEmptyString } from "./customTypes";
-import type { ModelType } from "./Model";
-import SoftDeletedModel from "./SoftDeletedModel";
-import withCommon from "./withCommon";
+import { answer, foreignKey, nonEmptyString } from "../typedModel/customTypes";
+import type { ModelType } from "../typedModel/Model";
+import SoftDeletedModel from "../typedModel/SoftDeletedModel";
+import withCommon from "../typedModel/withCommon";
 
 // The state of this guess, as handled by the operators:
 // * 'pending' means "shows up in the operator queue"
@@ -30,10 +30,11 @@ const Guess = withCommon(
     guess: answer,
     // Whether this was forward solved (10), backwards solved (-10), or somewhere
     // in between (only optional in that older hunts won't have it)
-    direction: z.number().int().min(-10).max(10).optional(),
-    // Submitted-evaluated probability that the answer is right (also only
-    // optional on older hunts)
-    confidence: z.number().int().min(0).max(100).optional(),
+    direction: z.int32().min(-10).max(10).optional(),
+    // How sure the submitter is that the answer is right, 0 to 100. The guess
+    // modal records Low, Medium and High as 0, 50 and 100 (also only optional
+    // on older hunts).
+    confidence: z.int32().min(0).max(100).optional(),
     state: GuessStates,
     // Additional notes can be used by the operator either for sharing (e.g.)
     // additional information received from the puzzle (e.g. for an intermediate
@@ -45,6 +46,7 @@ const Guess = withCommon(
 const Guesses = new SoftDeletedModel("jr_guesses", Guess);
 Guesses.addIndex({ deleted: 1, hunt: 1, puzzle: 1 });
 Guesses.addIndex({ deleted: 1, state: 1 });
+Guesses.addIndex({ hunt: 1 });
 export type GuessType = ModelType<typeof Guesses>;
 
 export default Guesses;

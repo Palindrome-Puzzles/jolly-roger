@@ -4,8 +4,6 @@ import Flags from "../Flags";
 import Logger from "../Logger";
 import Hunts from "../lib/models/Hunts";
 import MeteorUsers from "../lib/models/MeteorUsers";
-import Puzzles from "../lib/models/Puzzles";
-import Servers from "../lib/models/Servers";
 import CallHistories from "../lib/models/mediasoup/CallHistories";
 import ConnectAcks from "../lib/models/mediasoup/ConnectAcks";
 import ConnectRequests from "../lib/models/mediasoup/ConnectRequests";
@@ -20,19 +18,23 @@ import Routers from "../lib/models/mediasoup/Routers";
 import TransportRequests from "../lib/models/mediasoup/TransportRequests";
 import TransportStates from "../lib/models/mediasoup/TransportStates";
 import Transports from "../lib/models/mediasoup/Transports";
+import Puzzles from "../lib/models/Puzzles";
+import Servers from "../lib/models/Servers";
 import { checkAdmin, userMayJoinCallsForHunt } from "../lib/permission_stubs";
-import { registerPeriodicCleanupHook, serverId } from "./garbage-collection";
+import { registerPeriodicCleanupHook } from "./garbage-collection";
 import ignoringDuplicateKeyErrors from "./ignoringDuplicateKeyErrors";
+import recordCallPresence from "./recordCallPresence";
+import serverId from "./serverId";
 import withLock from "./withLock";
 
-registerPeriodicCleanupHook(async (deadServers) => {
-  await Peers.removeAsync({ createdServer: { $in: deadServers } });
+registerPeriodicCleanupHook(async (deadServer) => {
+  await Peers.removeAsync({ createdServer: deadServer });
 
   // Deleting a room creates a potential inconsistency, since we might still
   // have peers on other servers. Therefore, take out a lock to make sure we
   // see a consistent view (and everyone else does too), then check if there
   // are still peers joined to this room
-  for await (const room of Rooms.find({ routedServer: { $in: deadServers } })) {
+  for await (const room of Rooms.find({ routedServer: deadServer })) {
     await withLock(`mediasoup:room:${room.call}`, async () => {
       const removed = !!(await Rooms.removeAsync(room._id));
       if (!removed) {
@@ -102,6 +104,9 @@ Meteor.publish("mediasoup:metadata", async function (hunt, call) {
   return [Peers.find({ hunt, call }), CallHistories.find({ hunt, call })];
 });
 
+// Who is on a call anywhere in the hunt, for the puzzle list's solver column.
+// Only the fields the column needs: a peer's tab id is what mediasoup:join
+// keys on, so it stays with the per-call publication.
 Meteor.publish("mediasoup:metadataAll", async function (hunt) {
   check(hunt, String);
 
@@ -118,7 +123,10 @@ Meteor.publish("mediasoup:metadataAll", async function (hunt) {
     throw new Meteor.Error(403, "Not a member of this hunt");
   }
 
-  return Peers.find({ hunt });
+  return Peers.find(
+    { hunt },
+    { projection: { hunt: 1, call: 1, createdBy: 1 } },
+  );
 });
 
 Meteor.publish("mediasoup:join", async function (hunt, call, tab) {
@@ -129,6 +137,7 @@ Meteor.publish("mediasoup:join", async function (hunt, call, tab) {
   if (!this.userId) {
     throw new Meteor.Error(401, "Not logged in");
   }
+  const userId = this.userId;
 
   if (
     !userMayJoinCallsForHunt(
@@ -234,6 +243,14 @@ Meteor.publish("mediasoup:join", async function (hunt, call, tab) {
       }
     });
   });
+
+  // Record presence immediately so that tracking updates before the periodic
+  // sweep (mediasoup.ts) next runs
+  try {
+    await recordCallPresence({ hunt, call, user: userId });
+  } catch (error) {
+    Logger.error("mediasoup recordCallPresence failed", { error, call });
+  }
 
   return [Rooms.find({ call }), Routers.find({ call }), Peers.find({ call })];
 });

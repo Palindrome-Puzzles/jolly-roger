@@ -1,6 +1,7 @@
 import Announcements from "./Announcements";
 import BlobMappings from "./BlobMappings";
 import Bookmarks from "./Bookmarks";
+import ChatMessageRevisions from "./ChatMessageRevisions";
 import ChatMessages from "./ChatMessages";
 import ChatNotifications from "./ChatNotifications";
 import DiscordCache from "./DiscordCache";
@@ -11,6 +12,7 @@ import FeatureFlags from "./FeatureFlags";
 import FolderPermissions from "./FolderPermissions";
 import Guesses from "./Guesses";
 import Hunts from "./Hunts";
+import Jobs from "./Jobs";
 import CallHistories from "./mediasoup/CallHistories";
 import ConnectAcks from "./mediasoup/ConnectAcks";
 import ConnectRequests from "./mediasoup/ConnectRequests";
@@ -26,16 +28,19 @@ import TransportRequests from "./mediasoup/TransportRequests";
 import TransportStates from "./mediasoup/TransportStates";
 import Transports from "./mediasoup/Transports";
 import PendingAnnouncements from "./PendingAnnouncements";
-import PuzzleFeedbacks from "./PuzzleFeedbacks";
+import PuzzleInterests from "./PuzzleInterests";
+import PuzzleNotifications from "./PuzzleNotifications";
 import Puzzles from "./Puzzles";
 import Servers from "./Servers";
 import Settings from "./Settings";
 import Tags from "./Tags";
+import UserStatuses from "./UserStatuses";
 
 const Models = {
   Announcements,
   BlobMappings,
   Bookmarks,
+  ChatMessageRevisions,
   ChatMessages,
   ChatNotifications,
   DiscordCache,
@@ -46,6 +51,7 @@ const Models = {
   FolderPermissions,
   Guesses,
   Hunts,
+  Jobs,
   MediaSoup: {
     CallHistories,
     ConsumerAcks,
@@ -63,11 +69,13 @@ const Models = {
     TransportStates,
   },
   PendingAnnouncements,
-  PuzzleFeedbacks,
+  PuzzleInterests,
+  PuzzleNotifications,
   Puzzles,
   Servers,
   Settings,
   Tags,
+  UserStatuses,
 };
 
 export default Models;

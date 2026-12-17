@@ -1,24 +1,20 @@
 import type { PuzzleType } from "./models/Puzzles";
 
 export type Solvedness = "noAnswers" | "solved" | "unsolved";
-export const computeSolvedness = (puzzle: PuzzleType): Solvedness => {
+export const computeSolvedness = (
+  puzzle: Pick<
+    PuzzleType,
+    "answers" | "expectedAnswerCount" | "completedWithNoAnswer"
+  >,
+): Solvedness => {
   if (puzzle.expectedAnswerCount === 0) {
-    if (puzzle.completedWithNoAnswer && puzzle.markedComplete) {
-      return "solved";
-    } else if (puzzle.completedWithNoAnswer && !puzzle.markedComplete) {
-      return "unsolved";
-    } else {
-      return "noAnswers";
-    }
-  }
-
-  if (
-    puzzle.markedComplete ||
-    (puzzle.expectedAnswerCount !== -1 &&
-      puzzle.answers.length >= puzzle.expectedAnswerCount)
-  ) {
+    return puzzle.completedWithNoAnswer ? "solved" : "noAnswers";
+  } else if (puzzle.expectedAnswerCount < 0) {
+    // Nobody knows how many answers there are, so it can't be known to be done
+    return "unsolved";
+  } else if (puzzle.answers.length < puzzle.expectedAnswerCount) {
+    return "unsolved";
+  } else {
     return "solved";
   }
-
-  return "unsolved";
 };

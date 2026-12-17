@@ -6,12 +6,12 @@ import { faFilePen } from "@fortawesome/free-solid-svg-icons/faFilePen";
 import { faPeopleGroup } from "@fortawesome/free-solid-svg-icons/faPeopleGroup";
 import { faPhoneVolume } from "@fortawesome/free-solid-svg-icons/faPhoneVolume";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import OverlayTrigger from "react-bootstrap/OverlayTrigger";
 import Tooltip from "react-bootstrap/Tooltip";
+import { useTranslation } from "react-i18next";
 import { Sparklines, SparklinesLine, SparklinesSpots } from "react-sparklines";
 import styled, { css } from "styled-components";
-import { calendarTimeFormat } from "../../lib/calendarTimeFormat";
 import {
   ACTIVITY_GRANULARITY,
   ACTIVITY_SEGMENTS,
@@ -19,9 +19,9 @@ import {
 import relativeTimeFormat from "../../lib/relativeTimeFormat";
 import roundedTime from "../../lib/roundedTime";
 import ActivityBuckets from "../ActivityBuckets";
-import indexedDisplayNames from "../indexedDisplayNames";
+import HuntActivityStats from "../HuntActivityStats";
+import CalendarTime from "./CalendarTime";
 import RelativeTime from "./RelativeTime";
-import { PeopleListDiv } from "./styling/PeopleComponents";
 import { mediaBreakpointDown } from "./styling/responsive";
 
 const PuzzleActivityItems = styled.span`
@@ -86,34 +86,54 @@ const PuzzleActivityDetailTimeRange = styled.div`
   font-size: 12px;
 `;
 
+const displayNumber = (buckets: number[]) => {
+  return buckets.at(-1) ?? 0;
+};
+
 interface PuzzleActivityProps {
   huntId: string;
   puzzleId: string;
   unlockTime: Date;
-  subscribers: Record<string, string[]> | null;
 }
 
 const PuzzleActivity = ({
   huntId,
   puzzleId,
   unlockTime,
-  subscribers,
 }: PuzzleActivityProps) => {
   const [finalBucket, setFinalBucket] = useState(
     roundedTime(ACTIVITY_GRANULARITY),
   );
-  // biome-ignore lint/correctness/useExhaustiveDependencies(finalBucket): This does actually depend on finalBucket because we want to reset the timer whenever it changes.
-  useEffect(() => {
-    const nextBucket =
-      roundedTime(ACTIVITY_GRANULARITY).getTime() + ACTIVITY_GRANULARITY;
-    const timeout = nextBucket - Date.now();
-    const timer = Meteor.setTimeout(() => {
-      setFinalBucket(new Date(nextBucket));
-    }, timeout);
-    return () => Meteor.clearTimeout(timer);
-  }, [finalBucket]);
+  useEffect(
+    () => {
+      const nextBucket =
+        roundedTime(ACTIVITY_GRANULARITY).getTime() + ACTIVITY_GRANULARITY;
+      const timeout = nextBucket - Date.now();
+      const timer = Meteor.setTimeout(() => {
+        setFinalBucket(new Date(nextBucket));
+      }, timeout);
+      return () => Meteor.clearTimeout(timer);
+    },
+    // Note: The effect doesn't use finalBucket, but we want to reset the timer
+    // whenever it changes, so we include it in the dependency array.
+    [finalBucket],
+  );
 
-  const { totals, chats, calls, documents, maxTotalCount } = useTracker(() => {
+  const maxTotalCount = useTracker(
+    () => Math.max(1, HuntActivityStats.findOne(huntId)?.maxTotalUsers ?? 0),
+    [huntId],
+  );
+
+  const buckets = useTracker(
+    () => ActivityBuckets.find({ hunt: huntId, puzzle: puzzleId }).fetch(),
+    [huntId, puzzleId],
+  );
+
+  const { totals, chats, calls, documents } = useMemo(() => {
+    const bucketsByTime = new Map(
+      buckets.map((bucket) => [bucket.ts.getTime(), bucket]),
+    );
+
     // Build an array starting from now - ACTIVITY_GRANULARITY * ACTIVITY_BUCKETS to now
     // with ACTIVITY_GRANULARITY intervals.
     const counts = {
@@ -121,27 +141,12 @@ const PuzzleActivity = ({
       chats: [] as number[],
       calls: [] as number[],
       documents: [] as number[],
-      maxTotalCount: 0,
     };
 
-    counts.maxTotalCount = Math.max(
-      1,
-      ActivityBuckets.findOne(
-        {
-          hunt: huntId,
-        },
-        {
-          sort: { totalUsers: -1 },
-        },
-      )?.totalUsers ?? 0,
-    );
-
     for (let i = 0; i < ACTIVITY_SEGMENTS; i++) {
-      const bucket = ActivityBuckets.findOne({
-        hunt: huntId,
-        puzzle: puzzleId,
-        ts: new Date(finalBucket.getTime() - i * ACTIVITY_GRANULARITY),
-      });
+      const bucket = bucketsByTime.get(
+        finalBucket.getTime() - i * ACTIVITY_GRANULARITY,
+      );
 
       counts.totals.unshift(bucket?.totalUsers ?? 0);
       counts.chats.unshift(bucket?.chatUsers ?? 0);
@@ -154,76 +159,64 @@ const PuzzleActivity = ({
     // immediately at the start of a new bucket, without having to wait for the
     // next bucket to fill in.
     counts.totals[counts.totals.length - 1] = Math.max(
-      counts.totals[counts.totals.length - 1] ?? 0,
-      counts.totals[counts.totals.length - 2] ?? 0,
+      counts.totals.at(-1) ?? 0,
+      counts.totals.at(-2) ?? 0,
     );
     counts.chats[counts.chats.length - 1] = Math.max(
-      counts.chats[counts.chats.length - 1] ?? 0,
-      counts.chats[counts.chats.length - 2] ?? 0,
+      counts.chats.at(-1) ?? 0,
+      counts.chats.at(-2) ?? 0,
     );
     counts.calls[counts.calls.length - 1] = Math.max(
-      counts.calls[counts.calls.length - 1] ?? 0,
-      counts.calls[counts.calls.length - 2] ?? 0,
+      counts.calls.at(-1) ?? 0,
+      counts.calls.at(-2) ?? 0,
     );
     counts.documents[counts.documents.length - 1] = Math.max(
-      counts.documents[counts.documents.length - 1] ?? 0,
-      counts.documents[counts.documents.length - 2] ?? 0,
+      counts.documents.at(-1) ?? 0,
+      counts.documents.at(-2) ?? 0,
     );
 
     return counts;
-  }, [finalBucket, huntId, puzzleId]);
+  }, [buckets, finalBucket]);
 
   const idPrefix = useId();
 
+  const { t } = useTranslation();
+
   const unlockTooltip = (
     <Tooltip id={`${idPrefix}-unlock`}>
-      Puzzle unlocked: {calendarTimeFormat(unlockTime)}
+      {t("puzzle.activity.unlocked", "Puzzle unlocked")}:{" "}
+      <CalendarTime date={unlockTime} />
     </Tooltip>
   );
 
-  const displayNumber = (buckets: number[]) => {
-    return buckets[buckets.length - 1] ?? 0;
-  };
-
-  const displayNames = useTracker(() => indexedDisplayNames(), []);
-
-  const rtcViewers = subscribers?.callers ?? [];
-  const viewers = subscribers?.viewers ?? [];
-  const totalViewers = rtcViewers.length + viewers.length;
-
-  const viewerList = rtcViewers
-    .concat(viewers)
-    .map((id) => displayNames.get(id) || id);
-
   const sparklineTooltip = (
-    <Tooltip id={`puzzle-activity-sparkline-${puzzleId}`}>
+    <Tooltip id={`${idPrefix}-sparkline`}>
       <div>
-        {totalViewers > 0
-          ? "People working on this puzzle"
-          : "Recent activity on this puzzle"}
+        {t(
+          "puzzle.activity.activeSolverCount",
+          "People working on this puzzle",
+        )}
         :
-      </div>
-      <div>
-        <PeopleListDiv>{viewerList.join(", ")}</PeopleListDiv>
-        {/* <PeopleListDiv>
-        {.join(', ')}
-        </PeopleListDiv> */}
       </div>
       <PuzzleActivityDetailTimeRange>
         <div>
           {/* Don't need to use RelativeTime here because this duration doesn't change, even as now
             does */}
           {relativeTimeFormat(
-            new Date(Date.now() - ACTIVITY_GRANULARITY * ACTIVITY_SEGMENTS),
+            new Date(
+              finalBucket.getTime() - ACTIVITY_GRANULARITY * ACTIVITY_SEGMENTS,
+            ),
+            t,
+            { now: finalBucket },
           )}
         </div>
-        <div>now</div>
+        <div>{t("datetime.now", "now")}</div>
       </PuzzleActivityDetailTimeRange>
       <PuzzleActivityDetail>
         <div>
-          <FontAwesomeIcon icon={faCommentDots} fixedWidth />
+          <FontAwesomeIcon icon={faCommentDots} />
         </div>
-        <div>Chat</div>
+        <div>{t("puzzle.activity.chat", "Chat")}</div>
         <div>
           <Sparklines data={chats} min={0} max={Math.max(1, ...chats)}>
             <SparklinesLine color="white" />
@@ -234,9 +227,9 @@ const PuzzleActivity = ({
         </div>
         <div>{displayNumber(chats)}</div>
         <div>
-          <FontAwesomeIcon icon={faPhoneVolume} fixedWidth />
+          <FontAwesomeIcon icon={faPhoneVolume} />
         </div>
-        <div>Call</div>
+        <div>{t("puzzle.activity.call", "Call")}</div>
         <div>
           <Sparklines data={calls} min={0} max={Math.max(1, ...calls)}>
             <SparklinesLine color="white" />
@@ -247,9 +240,9 @@ const PuzzleActivity = ({
         </div>
         <div>{displayNumber(calls)}</div>
         <div>
-          <FontAwesomeIcon icon={faFilePen} fixedWidth />
+          <FontAwesomeIcon icon={faFilePen} />
         </div>
-        <div>Doc</div>
+        <div>{t("puzzle.activity.doc", "Doc")}</div>
         <div>
           <Sparklines data={documents} min={0} max={Math.max(1, ...documents)}>
             <SparklinesLine color="white" />
@@ -278,7 +271,7 @@ const PuzzleActivity = ({
       </OverlayTrigger>
       <OverlayTrigger placement="top" overlay={sparklineTooltip}>
         <PuzzleActivitySparkline>
-          <FontAwesomeIcon icon={faPeopleGroup} fixedWidth />
+          <FontAwesomeIcon icon={faPeopleGroup} />
           {/* Sparklines doesn't accept a className argument, so we can't use styled-components */}
           <Sparklines
             data={totals}
@@ -291,9 +284,7 @@ const PuzzleActivity = ({
               spotColors={{ "-1": "black", 0: "black", 1: "black" }}
             />
           </Sparklines>
-          <span>
-            {displayNumber(totals)}/{totalViewers}
-          </span>
+          <span>{displayNumber(totals)}</span>
         </PuzzleActivitySparkline>
       </OverlayTrigger>
     </PuzzleActivityItems>

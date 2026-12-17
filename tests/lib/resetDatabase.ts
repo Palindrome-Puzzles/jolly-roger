@@ -1,11 +1,13 @@
 import { promisify } from "node:util";
-import { check } from "meteor/check";
 import { Meteor } from "meteor/meteor";
 import { MongoInternals } from "meteor/mongo";
+import z from "zod";
 import TypedMethod from "../../imports/methods/TypedMethod";
 
-const resetDatabaseMethod = new TypedMethod<{ testName: string }, void>(
+const resetDatabaseMethod = new TypedMethod(
   "test.methods.resetDatabase",
+  z.tuple([z.strictObject({ testName: z.string() })]),
+  z.void(),
 );
 
 let resetDatabase: (testName: string) => Promise<void>;
@@ -15,6 +17,9 @@ if (Meteor.isServer) {
     require("../../imports/server/methods/defineMethod").default;
   const Migrations: typeof import("../../imports/server/migrations/Migrations").default =
     require("../../imports/server/migrations/Migrations").default;
+  const {
+    startupHooksComplete,
+  }: typeof import("../../imports/server/runIfLatestBuild") = require("../../imports/server/runIfLatestBuild");
 
   // We track a few bits of information here to make it easier to tell what's
   // going on in the event that the server receives concurrent `resetDatabase`
@@ -44,6 +49,11 @@ if (Meteor.isServer) {
     entries += 1;
     currentTest = testName;
 
+    // The first tests start while the schemas, indexes and migrations are
+    // still being set up on startup; wiping the database under that run
+    // leaves its migration control record missing and crashes the server.
+    await startupHooksComplete;
+
     // Remove all the contents of all not-mongo-internal collections
     const db = MongoInternals.defaultRemoteCollectionDriver().mongo.db;
     const collections = await db.collections();
@@ -67,11 +77,6 @@ if (Meteor.isServer) {
   };
 
   defineMethod(resetDatabaseMethod, {
-    validate(arg: unknown) {
-      check(arg, { testName: String });
-
-      return arg;
-    },
     run({ testName }) {
       return resetDatabase(testName);
     },

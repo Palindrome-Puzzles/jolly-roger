@@ -1,13 +1,8 @@
 import React from "react";
-import styled from "styled-components";
-import type { ChatMessageType } from "../../lib/models/ChatMessages";
 import type { PuzzleType } from "../../lib/models/Puzzles";
 import type { TagType } from "../../lib/models/Tags";
+import type { PuzzleViewers } from "../../lib/puzzleViewers";
 import Puzzle from "./Puzzle";
-
-const StyledPuzzleListDiv = styled.div`
-  margin-bottom: 1em;
-`;
 
 const PuzzleList = React.memo(
   ({
@@ -15,12 +10,9 @@ const PuzzleList = React.memo(
     bookmarked,
     allTags,
     canUpdate,
-    showSolvers,
     suppressTags,
-    segmentAnswers,
-    subscribers,
-    pinnedMessages,
-    puzzleUsers,
+    showViewers,
+    viewers,
   }: {
     // The puzzles to show in this list
     puzzles: PuzzleType[];
@@ -28,20 +20,17 @@ const PuzzleList = React.memo(
     // All tags for this hunt, including those not used by any puzzles
     allTags: TagType[];
     canUpdate: boolean;
-    showSolvers: "viewers" | "hide" | "active";
     suppressTags?: string[];
-    segmentAnswers?: boolean;
-    subscribers?: Record<string, Record<string, string[]>>;
-    pinnedMessages?: ChatMessageType[] | null;
-    puzzleUsers: Record<string, string[]>;
+    // Whether to show who is on each puzzle, and who that is (by puzzle id)
+    showViewers?: boolean;
+    viewers?: Record<string, PuzzleViewers>;
   }) => {
     // This component just renders the puzzles provided, in order.
     // Adjusting order based on tags, tag groups, etc. is to be done at
     // a higher layer.
     return (
-      <StyledPuzzleListDiv className="puzzle-list">
+      <div>
         {puzzles.map((puzzle) => {
-          const puzzleId = puzzle._id;
           return (
             <Puzzle
               key={puzzle._id}
@@ -50,22 +39,12 @@ const PuzzleList = React.memo(
               allTags={allTags}
               canUpdate={canUpdate}
               suppressTags={suppressTags}
-              segmentAnswers={segmentAnswers}
-              showSolvers={showSolvers}
-              subscribers={
-                subscribers && puzzleId in subscribers
-                  ? subscribers[puzzleId]
-                  : null
-              }
-              puzzleUsers={
-                puzzleUsers && puzzleId in puzzleUsers
-                  ? puzzleUsers[puzzleId]
-                  : []
-              }
+              showViewers={showViewers}
+              viewers={viewers?.[puzzle._id]}
             />
           );
         })}
-      </StyledPuzzleListDiv>
+      </div>
     );
   },
 );

@@ -1,20 +1,12 @@
-import { check } from "meteor/check";
 import { Meteor } from "meteor/meteor";
 import Flags from "../../Flags";
 import ConsumerAcks from "../../lib/models/mediasoup/ConsumerAcks";
 import Consumers from "../../lib/models/mediasoup/Consumers";
 import mediasoupAckConsumer from "../../methods/mediasoupAckConsumer";
-import { serverId } from "../garbage-collection";
+import serverId from "../serverId";
 import defineMethod from "./defineMethod";
 
 defineMethod(mediasoupAckConsumer, {
-  validate(arg) {
-    check(arg, {
-      consumerId: String,
-    });
-    return arg;
-  },
-
   async run({ consumerId }) {
     if (!this.userId) {
       throw new Meteor.Error(401, "Not logged in");

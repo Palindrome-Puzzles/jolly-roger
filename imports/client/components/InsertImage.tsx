@@ -2,8 +2,10 @@ import { useSubscribe, useTracker } from "meteor/react-meteor-data";
 import { faImage } from "@fortawesome/free-solid-svg-icons/faImage";
 import { faSpinner } from "@fortawesome/free-solid-svg-icons/faSpinner";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import type { ChangeEvent, MouseEvent } from "react";
-import React, {
+import type { TFunction } from "i18next";
+import type React from "react";
+import type { ChangeEvent, MouseEvent, SubmitEvent } from "react";
+import {
   useCallback,
   useId,
   useImperativeHandle,
@@ -22,6 +24,8 @@ import Modal from "react-bootstrap/Modal";
 import Tab from "react-bootstrap/Tab";
 import Tabs from "react-bootstrap/Tabs";
 import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
+import { MAX_UPLOAD_BYTES } from "../../lib/imageUploads";
 import createDocumentImageUpload from "../../methods/createDocumentImageUpload";
 import type { ImageSource } from "../../methods/insertDocumentImage";
 import insertDocumentImage from "../../methods/insertDocumentImage";
@@ -39,7 +43,70 @@ enum InsertImageSubmitState {
   ERROR,
 }
 
-class InvalidImage extends Error {}
+export class InvalidImage extends Error {}
+
+const DIRECTLY_SUPPORTED_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+]);
+
+const DIRECTLY_SUPPORTED_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif"]);
+
+export const isDirectlySupported = (file: File): boolean => {
+  if (file.type) {
+    return DIRECTLY_SUPPORTED_MIME_TYPES.has(file.type.toLowerCase());
+  }
+  const ext = file.name.split(".").pop()?.toLowerCase();
+  return DIRECTLY_SUPPORTED_EXTENSIONS.has(ext ?? "");
+};
+
+export const convertImageToPng = async (file: File): Promise<File> => {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.addEventListener("load", () => resolve(image));
+      image.addEventListener("error", () =>
+        reject(
+          new InvalidImage(
+            "This image format is not supported by your browser for conversion. Please use PNG, JPG, or GIF.",
+          ),
+        ),
+      );
+      image.src = url;
+    });
+
+    if (img.naturalWidth === 0 || img.naturalHeight === 0) {
+      throw new InvalidImage("Image dimensions must be greater than zero.");
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new InvalidImage("Failed to get canvas 2D context.");
+    }
+    ctx.drawImage(img, 0, 0);
+
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((b) => {
+        if (b) {
+          resolve(b);
+        } else {
+          reject(new InvalidImage("Failed to convert image to PNG."));
+        }
+      }, "image/png");
+    });
+
+    const baseName = file.name.replace(/\.[^./\\]+$/, "");
+    const newFilename = `${baseName}.png`;
+    return new File([blob], newFilename, { type: "image/png" });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+};
 
 export const validateImageForDirectUpload = async (
   file: File,
@@ -78,11 +145,13 @@ const makeImageSource = async ({
   imageSource,
   file,
   imageUrl,
+  t,
 }: {
   documentId: string;
   imageSource: string;
   file?: File;
   imageUrl: string;
+  t: TFunction;
 }): Promise<ImageSource> => {
   if (imageSource === "link") {
     return {
@@ -95,20 +164,34 @@ const makeImageSource = async ({
     throw new Error("No file provided");
   }
 
+  const uploadFile = isDirectlySupported(file)
+    ? file
+    : await convertImageToPng(file);
+
   const upload = await createDocumentImageUpload.callPromise({
     documentId,
-    filename: file.name,
-    mimeType: file.type,
+    filename: uploadFile.name,
+    mimeType: uploadFile.type,
   });
   // If we don't get an upload spec back, then S3 isn't configured and we can
   // fall back to blob inserts
   if (!upload) {
-    const validatedContents = await validateImageForDirectUpload(file);
+    const validatedContents = await validateImageForDirectUpload(uploadFile);
     return {
       source: "upload",
-      filename: file.name,
+      filename: uploadFile.name,
       contents: validatedContents,
     };
+  }
+
+  // The bucket would refuse it, and the no-cors POST below can't see a
+  // refusal, so the sheet would be sent an image that isn't there.
+  if (uploadFile.size > MAX_UPLOAD_BYTES) {
+    throw new InvalidImage(
+      t("chat.imageUpload.tooBig", "Images can be at most {{size}} MB.", {
+        size: MAX_UPLOAD_BYTES / (1024 * 1024),
+      }),
+    );
   }
 
   const { publicUrl, uploadUrl, fields } = upload;
@@ -116,7 +199,7 @@ const makeImageSource = async ({
   for (const [key, value] of Object.entries(fields)) {
     formData.append(key, value);
   }
-  formData.append("file", file);
+  formData.append("file", uploadFile);
   await fetch(uploadUrl, {
     method: "POST",
     mode: "no-cors",
@@ -129,173 +212,178 @@ const makeImageSource = async ({
   };
 };
 
-const InsertImageModal = React.forwardRef(
-  (
-    { documentId, sheets }: { documentId: string; sheets: Sheet[] },
-    forwardedRef: React.Ref<ImageInsertModalHandle>,
-  ) => {
-    // Pop up by default when first rendered.
-    const [visible, setVisible] = useState(true);
-    const show = useCallback(() => setVisible(true), []);
-    const hide = useCallback(() => setVisible(false), []);
-    useImperativeHandle(forwardedRef, () => ({ show }), [show]);
+const InsertImageModal = ({
+  documentId,
+  sheets,
+  ref,
+}: {
+  documentId: string;
+  sheets: Sheet[];
+  ref: React.Ref<ImageInsertModalHandle>;
+}) => {
+  const { t } = useTranslation();
+  // Pop up by default when first rendered.
+  const [visible, setVisible] = useState(true);
+  const show = useCallback(() => setVisible(true), []);
+  const hide = useCallback(() => setVisible(false), []);
+  useImperativeHandle(ref, () => ({ show }), [show]);
 
-    const [submitState, setSubmitState] = useState<InsertImageSubmitState>(
-      InsertImageSubmitState.IDLE,
-    );
-    const [submitError, setSubmitError] = useState<string>("");
-    const clearError = useCallback(
-      () => setSubmitState(InsertImageSubmitState.IDLE),
-      [],
-    );
+  const [submitState, setSubmitState] = useState(InsertImageSubmitState.IDLE);
+  const [submitError, setSubmitError] = useState("");
+  const clearError = useCallback(
+    () => setSubmitState(InsertImageSubmitState.IDLE),
+    [],
+  );
 
-    const [sheet, setSheet] = useState<number>(sheets[0]?.id ?? 0);
-    const onChangeSheet = useCallback((e: ChangeEvent<HTMLSelectElement>) => {
-      setSheet(parseInt(e.target.value, 10));
-    }, []);
+  const [sheet, setSheet] = useState(sheets[0]?.id ?? 0);
+  const onChangeSheet = useCallback((e: ChangeEvent<HTMLSelectElement>) => {
+    setSheet(parseInt(e.target.value, 10));
+  }, []);
 
-    const sheetOptions = useMemo(() => {
-      return sheets.map((s) => {
-        return (
-          <option key={s.id} value={s.id}>
-            {s.name}
-          </option>
-        );
-      });
-    }, [sheets]);
+  const sheetOptions = useMemo(() => {
+    return sheets.map((s) => {
+      return (
+        <option key={s.id} value={s.id}>
+          {s.name}
+        </option>
+      );
+    });
+  }, [sheets]);
 
-    const [imageSource, setImageSource] = useState<string>("upload");
-    const onSelectTab = useCallback((k: string | null) => {
-      if (k) {
-        setImageSource(k);
-      }
-    }, []);
+  const [imageSource, setImageSource] = useState("upload");
+  const onSelectTab = useCallback((k: string | null) => {
+    if (k) {
+      setImageSource(k);
+    }
+  }, []);
 
-    const fileRef = useRef<HTMLInputElement>(null);
-    const [file, setFile] = useState<File>();
-    const [fileInvalid, setFileInvalid] = useState<boolean>(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [file, setFile] = useState<File>();
+  const [fileInvalid, setFileInvalid] = useState(false);
 
-    const onChangeFile = useCallback((e: ChangeEvent<HTMLInputElement>) => {
-      const newFile = e.target.files?.[0];
-      setFile(newFile);
-      setFileInvalid(false);
-      e.target.setCustomValidity("");
-    }, []);
+  const onChangeFile = useCallback((e: ChangeEvent<HTMLInputElement>) => {
+    const newFile = e.target.files?.[0];
+    setFile(newFile);
+    setFileInvalid(false);
+    e.target.setCustomValidity("");
+  }, []);
 
-    const [url, setUrl] = useState<string>("");
-    const onChangeUrl = useCallback((e: ChangeEvent<HTMLInputElement>) => {
-      setUrl(e.target.value);
-    }, []);
+  const [url, setUrl] = useState("");
+  const onChangeUrl = useCallback((e: ChangeEvent<HTMLInputElement>) => {
+    setUrl(e.target.value);
+  }, []);
 
-    const onSubmit = useCallback(
-      (e: MouseEvent<HTMLFormElement>) => {
-        e.preventDefault();
-        e.stopPropagation();
+  const onSubmit = useCallback(
+    (e: SubmitEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
 
-        void (async () => {
-          setSubmitState(InsertImageSubmitState.SUBMITTING);
-          try {
-            const image = await makeImageSource({
-              documentId,
-              imageSource,
-              file,
-              imageUrl: url,
-            });
+      void (async () => {
+        setSubmitState(InsertImageSubmitState.SUBMITTING);
+        try {
+          const image = await makeImageSource({
+            documentId,
+            imageSource,
+            file,
+            imageUrl: url,
+            t,
+          });
 
-            await insertDocumentImage.callPromise({
-              documentId,
-              sheetId: sheet,
-              image,
-            });
+          await insertDocumentImage.callPromise({
+            documentId,
+            sheetId: sheet,
+            image,
+          });
+          setSubmitState(InsertImageSubmitState.IDLE);
+          hide();
+        } catch (err) {
+          if (err instanceof InvalidImage) {
+            setFileInvalid(true);
+            fileRef.current?.setCustomValidity(err.message);
+            fileRef.current?.reportValidity();
             setSubmitState(InsertImageSubmitState.IDLE);
-            hide();
-          } catch (err) {
-            if (err instanceof InvalidImage) {
-              setFileInvalid(true);
-              fileRef.current?.setCustomValidity(err.message);
-              fileRef.current?.reportValidity();
-              setSubmitState(InsertImageSubmitState.IDLE);
-            } else {
-              setSubmitState(InsertImageSubmitState.ERROR);
-              setSubmitError(
-                err instanceof Error ? err.message : "Unknown error",
-              );
-            }
+          } else {
+            setSubmitState(InsertImageSubmitState.ERROR);
+            setSubmitError(
+              err instanceof Error ? err.message : "Unknown error",
+            );
           }
-        })();
-      },
-      [documentId, imageSource, file, url, sheet, hide],
-    );
+        }
+      })();
+    },
+    [documentId, imageSource, file, url, sheet, hide, t],
+  );
 
-    const submitDisabled = submitState === InsertImageSubmitState.SUBMITTING;
+  const submitDisabled = submitState === InsertImageSubmitState.SUBMITTING;
 
-    const idPrefix = useId();
+  const idPrefix = useId();
 
-    const modal = (
-      <Modal show={visible} onHide={hide}>
-        <Modal.Header closeButton>Insert image</Modal.Header>
-        <Form onSubmit={onSubmit}>
-          <Modal.Body>
-            <FormGroup className="mb-3" controlId={`${idPrefix}-sheet-select`}>
-              <FormLabel>Choose a sheet</FormLabel>
-              <FormSelect
-                id={`${idPrefix}-sheet-select`}
-                onChange={onChangeSheet}
-                value={sheet}
-              >
-                {sheetOptions}
-              </FormSelect>
-            </FormGroup>
-            <Tabs
-              activeKey={imageSource}
-              onSelect={onSelectTab}
-              className="mb-3"
+  const modal = (
+    <Modal show={visible} onHide={hide}>
+      <Modal.Header closeButton>
+        {t("puzzle.insertImage.insertImage", "Insert image")}
+      </Modal.Header>
+      <Form onSubmit={onSubmit}>
+        <Modal.Body>
+          <FormGroup className="mb-3" controlId={`${idPrefix}-sheet-select`}>
+            <FormLabel>
+              {t("puzzle.insertImage.chooseSheet", "Choose a sheet")}
+            </FormLabel>
+            <FormSelect
+              id={`${idPrefix}-sheet-select`}
+              onChange={onChangeSheet}
+              value={sheet}
             >
-              <Tab eventKey="upload" title="Upload">
+              {sheetOptions}
+            </FormSelect>
+          </FormGroup>
+          <Tabs activeKey={imageSource} onSelect={onSelectTab} className="mb-3">
+            <Tab
+              eventKey="upload"
+              title={t("puzzle.insertImage.Upload", "Upload")}
+            >
+              <FormControl
+                type="file"
+                onChange={onChangeFile}
+                isInvalid={fileInvalid}
+                required={imageSource === "upload"}
+                ref={fileRef}
+                accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp,image/svg+xml,.png,.jpg,.jpeg,.gif,.webp,.avif,.bmp,.svg"
+              />
+            </Tab>
+            <Tab eventKey="link" title={t("puzzle.insertImage.link", "Link")}>
+              <FormGroup className="mb-3" controlId={`${idPrefix}-image-link`}>
+                <FormLabel>
+                  {t("puzzle.insertImage.imageUrl", "Image URL")}
+                </FormLabel>
                 <FormControl
-                  type="file"
-                  onChange={onChangeFile}
-                  isInvalid={fileInvalid}
-                  required={imageSource === "upload"}
-                  ref={fileRef}
-                  accept=".png,.jpg,.jpeg,.gif"
+                  type="url"
+                  required={imageSource === "link"}
+                  onChange={onChangeUrl}
+                  value={url}
                 />
-              </Tab>
-              <Tab eventKey="link" title="Link">
-                <FormGroup
-                  className="mb-3"
-                  controlId={`${idPrefix}-image-link`}
-                >
-                  <FormLabel>Image URL</FormLabel>
-                  <FormControl
-                    type="url"
-                    required={imageSource === "link"}
-                    onChange={onChangeUrl}
-                    value={url}
-                  />
-                </FormGroup>
-              </Tab>
-            </Tabs>
-          </Modal.Body>
-          <Modal.Footer>
-            <div className="mb-3">
-              <Button variant="primary" type="submit" disabled={submitDisabled}>
-                Insert
-              </Button>
-            </div>
-            {submitState === InsertImageSubmitState.ERROR ? (
-              <Alert variant="danger" dismissible onClose={clearError}>
-                {submitError}
-              </Alert>
-            ) : null}
-          </Modal.Footer>
-        </Form>
-      </Modal>
-    );
+              </FormGroup>
+            </Tab>
+          </Tabs>
+        </Modal.Body>
+        <Modal.Footer>
+          <div className="mb-3">
+            <Button variant="primary" type="submit" disabled={submitDisabled}>
+              {t("puzzle.insertImage.insert", "Insert")}
+            </Button>
+          </div>
+          {submitState === InsertImageSubmitState.ERROR ? (
+            <Alert variant="danger" dismissible onClose={clearError}>
+              {submitError}
+            </Alert>
+          ) : null}
+        </Modal.Footer>
+      </Form>
+    </Modal>
+  );
 
-    return createPortal(modal, document.body);
-  },
-);
+  return createPortal(modal, document.body);
+};
 
 const InsertImage = ({ documentId }: { documentId: string }) => {
   useSubscribe("googleScriptInfo");
@@ -312,6 +400,8 @@ const InsertImage = ({ documentId }: { documentId: string }) => {
     () => setListSheetsError(undefined),
     [],
   );
+
+  const { t } = useTranslation();
 
   const onStartInsert = useCallback(
     (e: MouseEvent) => {
@@ -371,7 +461,8 @@ const InsertImage = ({ documentId }: { documentId: string }) => {
         onClick={onStartInsert}
         disabled={loading}
       >
-        <FontAwesomeIcon icon={faImage} /> Insert image
+        <FontAwesomeIcon icon={faImage} />{" "}
+        {t("puzzle.insertImage.insertImage", "Insert image")}
         {loading && (
           <>
             {" "}

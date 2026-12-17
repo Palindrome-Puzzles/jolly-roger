@@ -32,9 +32,10 @@ import ProgressBar from "react-bootstrap/ProgressBar";
 import Row from "react-bootstrap/Row";
 import Table from "react-bootstrap/Table";
 import Tooltip from "react-bootstrap/Tooltip";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import styled, { css } from "styled-components";
 import { RECENT_ACTIVITY_TIME_WINDOW_MS } from "../../lib/config/webrtc";
+import { gracePeriod } from "../../lib/garbageCollection";
 import isAdmin from "../../lib/isAdmin";
 import { groupedBy } from "../../lib/listUtils";
 import MeteorUsers from "../../lib/models/MeteorUsers";
@@ -60,9 +61,12 @@ import Transports from "../../lib/models/mediasoup/Transports";
 import Puzzles from "../../lib/models/Puzzles";
 import type { ServerType } from "../../lib/models/Servers";
 import Servers from "../../lib/models/Servers";
+import useObservedFind from "../hooks/useObservedFind";
 import Avatar from "./Avatar";
 import CopyToClipboardButton from "./CopyToClipboardButton";
 import Loading from "./Loading";
+import RelativeTime from "./RelativeTime";
+import SpinnerTimer from "./SpinnerTimer";
 
 const ClipButton = ({ text }: { text: string }) => {
   return (
@@ -212,17 +216,14 @@ const Producer = ({ producer }: { producer: ProducerClientType }) => {
     if (!producerServer) {
       return [
         "Connecting",
-        <FontAwesomeIcon key="spinner" icon={faSpinner} spin fixedWidth />,
+        <FontAwesomeIcon key="spinner" icon={faSpinner} spin />,
       ];
     } else if (producer.paused) {
-      return [
-        "Paused",
-        <FontAwesomeIcon key="pause" icon={faPause} fixedWidth />,
-      ];
+      return ["Paused", <FontAwesomeIcon key="pause" icon={faPause} />];
     } else {
       return [
         "Broadcasting",
-        <FontAwesomeIcon key="broadcast" icon={faBroadcastTower} fixedWidth />,
+        <FontAwesomeIcon key="broadcast" icon={faBroadcastTower} />,
       ];
     }
   }, [producer.paused, producerServer]);
@@ -242,7 +243,6 @@ const Producer = ({ producer }: { producer: ProducerClientType }) => {
         >
           <FontAwesomeIcon
             icon={producer.kind === "audio" ? faMicrophone : faVideo}
-            fixedWidth
           />
         </OverlayTrigger>
         <OverlayTrigger
@@ -317,18 +317,12 @@ const Consumer = ({ consumer }: { consumer: ConsumerType }) => {
     if (!consumerAcked) {
       return [
         "Connecting",
-        <FontAwesomeIcon key="spinner" icon={faSpinner} spin fixedWidth />,
+        <FontAwesomeIcon key="spinner" icon={faSpinner} spin />,
       ];
     } else if (consumer.paused) {
-      return [
-        "Paused",
-        <FontAwesomeIcon key="pause" icon={faPause} fixedWidth />,
-      ];
+      return ["Paused", <FontAwesomeIcon key="pause" icon={faPause} />];
     } else {
-      return [
-        "Active",
-        <FontAwesomeIcon key="play" icon={faPlay} fixedWidth />,
-      ];
+      return ["Active", <FontAwesomeIcon key="play" icon={faPlay} />];
     }
   }, [consumer.paused, consumerAcked]);
 
@@ -352,7 +346,6 @@ const Consumer = ({ consumer }: { consumer: ConsumerType }) => {
         >
           <FontAwesomeIcon
             icon={consumer.kind === "audio" ? faMicrophone : faVideo}
-            fixedWidth
           />
         </OverlayTrigger>
         <OverlayTrigger
@@ -366,7 +359,7 @@ const Consumer = ({ consumer }: { consumer: ConsumerType }) => {
         {" ("}
         <CopyableInput value={consumer._id} />
         {") "}
-        <FontAwesomeIcon icon={faArrowCircleLeft} fixedWidth />
+        <FontAwesomeIcon icon={faArrowCircleLeft} />
         {producerPeer && <UserDisplay userId={producerPeer?.createdBy} />}
         {" ("}
         <CopyableInput value={consumer.producerPeer} />)
@@ -420,43 +413,38 @@ const Transport = ({ transport }: { transport: TransportType }) => {
     [transport.transportId],
   );
 
-  // TODO: consider using useFind once fixed upstream
-  const producers = useTracker(
+  const producers = useObservedFind(
     () =>
       ProducerClients.find(
         { transport: transport._id },
         { sort: { createdAt: 1 } },
-      ).fetch(),
+      ),
     [transport._id],
   );
 
-  // TODO: consider using useFind once fixed upstream
-  const consumers = useTracker(
+  const consumers = useObservedFind(
     () =>
       Consumers.find(
         { transportId: transport.transportId },
         { sort: { createdAt: 1 } },
-      ).fetch(),
+      ),
     [transport.transportId],
   );
 
   const [statusTooltip, statusIcon] = useMemo(() => {
     if (connectionCompleted) {
-      return [
-        "Connected",
-        <FontAwesomeIcon key="wifi" icon={faWifi} fixedWidth />,
-      ];
+      return ["Connected", <FontAwesomeIcon key="wifi" icon={faWifi} />];
     } else if (connectionStarted) {
       return [
         "Connecting",
-        <FontAwesomeIcon key="spinner" icon={faSpinner} fixedWidth spin />,
+        <FontAwesomeIcon key="spinner" icon={faSpinner} spin />,
       ];
     } else {
       return [
         "Not connected",
         <span key="not-connected" className="fa-layers fa-fw">
-          <FontAwesomeIcon icon={faWifi} fixedWidth />
-          <FontAwesomeIcon icon={faSlash} fixedWidth />
+          <FontAwesomeIcon icon={faWifi} />
+          <FontAwesomeIcon icon={faSlash} />
         </span>,
       ];
     }
@@ -491,7 +479,7 @@ const Transport = ({ transport }: { transport: TransportType }) => {
             </Tooltip>
           }
         >
-          <FontAwesomeIcon icon={directionIcon} fixedWidth />
+          <FontAwesomeIcon icon={directionIcon} />
         </OverlayTrigger>
         {" ("}
         <CopyableInput value={transport._id} />)
@@ -601,19 +589,13 @@ const Transport = ({ transport }: { transport: TransportType }) => {
 };
 
 const Peer = ({ peer }: { peer: PeerType }) => {
-  // TODO: consider using useFind once fixed upstream
-  const transportRequests = useTracker(
+  const transportRequests = useObservedFind(
     () =>
-      TransportRequests.find(
-        { peer: peer._id },
-        { sort: { createdAt: 1 } },
-      ).fetch(),
+      TransportRequests.find({ peer: peer._id }, { sort: { createdAt: 1 } }),
     [peer._id],
   );
-  // TODO: consider using useFind once fixed upstream
-  const transports = useTracker(
-    () =>
-      Transports.find({ peer: peer._id }, { sort: { createdAt: 1 } }).fetch(),
+  const transports = useObservedFind(
+    () => Transports.find({ peer: peer._id }, { sort: { createdAt: 1 } }),
     [peer._id],
   );
   const producerCount = useTracker(
@@ -640,7 +622,6 @@ const Peer = ({ peer }: { peer: PeerType }) => {
         >
           <FontAwesomeIcon
             icon={peer.muted ? faMicrophoneSlash : faMicrophone}
-            fixedWidth
           />
         </OverlayTrigger>
         <OverlayTrigger
@@ -651,10 +632,7 @@ const Peer = ({ peer }: { peer: PeerType }) => {
             </Tooltip>
           }
         >
-          <FontAwesomeIcon
-            icon={peer.deafened ? faVolumeMute : faVolumeUp}
-            fixedWidth
-          />
+          <FontAwesomeIcon icon={peer.deafened ? faVolumeMute : faVolumeUp} />
         </OverlayTrigger>
         <UserDisplay userId={peer.createdBy} />
         {" ("}
@@ -777,7 +755,7 @@ const Room = ({ room }: { room: RoomType }) => {
     () => CallHistories.findOne({ call: room.call })?.lastActivity,
     [room.call],
   );
-  const [recentActivity, setRecentActivity] = useState<boolean>(false);
+  const [recentActivity, setRecentActivity] = useState(false);
   useEffect(() => {
     let timeout: number | undefined;
     const lastActivityMs = lastActivity?.getTime() ?? 0;
@@ -795,9 +773,8 @@ const Room = ({ room }: { room: RoomType }) => {
       }
     };
   }, [lastActivity]);
-  // TODO: consider using useFind once fixed upstream
-  const peers = useTracker(
-    () => Peers.find({ call: room.call }, { sort: { createdAt: 1 } }).fetch(),
+  const peers = useObservedFind(
+    () => Peers.find({ call: room.call }, { sort: { createdAt: 1 } }),
     [room.call],
   );
   const tooltipIdPrefix = useId();
@@ -816,10 +793,7 @@ const Room = ({ room }: { room: RoomType }) => {
             </Tooltip>
           }
         >
-          <FontAwesomeIcon
-            icon={recentActivity ? faVolumeUp : faVolumeOff}
-            fixedWidth
-          />
+          <FontAwesomeIcon icon={recentActivity ? faVolumeUp : faVolumeOff} />
         </OverlayTrigger>
         <CallDisplay call={room.call} />
       </Accordion.Header>
@@ -887,9 +861,8 @@ const RoomList = ({ rooms }: { rooms: RoomType[] }) => {
 };
 
 const RoomlessPeers = ({ calls }: { calls: string[] }) => {
-  // TODO: consider using useFind once fixed upstream
-  const peers = useTracker(
-    () => Peers.find({ call: { $nin: calls } }).fetch(),
+  const peers = useObservedFind(
+    () => Peers.find({ call: { $nin: calls } }),
     [calls],
   );
 
@@ -949,6 +922,129 @@ const RoomlessPeers = ({ calls }: { calls: string[] }) => {
   );
 };
 
+const ServerTableRow = ({
+  server,
+  roomCount,
+  roomPercentage,
+}: {
+  server: ServerType;
+  roomCount: number;
+  roomPercentage: number;
+}) => {
+  const idPrefix = useId();
+  const deadline = server.updatedAt.getTime() + gracePeriod;
+  return (
+    <tr key={server._id}>
+      <td>
+        <ClipButton text={server._id} />
+        <code>{server._id}</code>
+      </td>
+      <td>
+        <ClipButton text={server.hostname} />
+        <code>{server.hostname}</code>
+      </td>
+      <td>
+        <ClipButton text={server.pid.toString()} />
+        <code>{server.pid}</code>
+      </td>
+      <td>
+        {server.createdAt ? (
+          <OverlayTrigger
+            placement="top"
+            overlay={
+              <Tooltip id={`${idPrefix}-created-at`}>
+                {server.createdAt.toISOString()}
+              </Tooltip>
+            }
+          >
+            <span>
+              <RelativeTime
+                date={server.createdAt}
+                minimumUnit="second"
+                maxElements={2}
+              />
+            </span>
+          </OverlayTrigger>
+        ) : undefined}
+      </td>
+      <td>
+        <OverlayTrigger
+          placement="top"
+          overlay={
+            <Tooltip id={`${idPrefix}-updated-at`}>
+              {server.updatedAt.toISOString()}
+            </Tooltip>
+          }
+        >
+          <span>
+            <SpinnerTimer
+              width={16}
+              height={16}
+              startTime={server.updatedAt.getTime()}
+              endTime={deadline}
+            />
+            <RelativeTime
+              date={server.updatedAt}
+              minimumUnit="second"
+              maxElements={2}
+            />
+          </span>
+        </OverlayTrigger>
+      </td>
+      <td>{roomCount}</td>
+      <td>
+        <ProgressBar now={roomPercentage} />
+      </td>
+    </tr>
+  );
+};
+
+const StyledServerTable = styled(Table)`
+  table-layout: fixed;
+
+  /* Server ID, fixed width type */
+  th:nth-child(1),
+  td:nth-child(1) {
+    width: 200px;
+  }
+
+  /* Hostname we allow to autosize */
+  th:nth-child(2),
+  td:nth-child(2) {
+    width: 250px;
+  }
+
+  /* PID */
+  th:nth-child(3),
+  td:nth-child(3) {
+    width: 100px;
+  }
+
+  /* Started */
+  th:nth-child(4),
+  td:nth-child(4) {
+    width: 220px;
+  }
+
+  /* Last heartbeat */
+  th:nth-child(5),
+  td:nth-child(5) {
+    width: 200px;
+  }
+
+  /* Rooms */
+  th:nth-child(6),
+  td:nth-child(6) {
+    width: 20px;
+  }
+
+  /* Load fraction */
+  th:nth-child(7),
+  td:nth-child(7) {
+    width: 300px;
+  }
+`;
+
 const ServerTable = ({ servers }: { servers: ServerType[] }) => {
   const roomsByServer = useTracker(() => {
     return groupedBy(Rooms.find().fetch(), (room) => room.routedServer);
@@ -963,14 +1059,16 @@ const ServerTable = ({ servers }: { servers: ServerType[] }) => {
     <>
       <h2>Servers</h2>
 
-      <Table hover size="sm">
+      <StyledServerTable responsive hover size="sm">
         <thead>
           <tr>
             <th>Server ID</th>
             <th>Hostname</th>
             <th>PID</th>
+            <th>Started</th>
             <th>Last heartbeat</th>
-            <th colSpan={2}>Rooms</th>
+            <th>Rooms</th>
+            <th />
           </tr>
         </thead>
         <tbody>
@@ -979,29 +1077,16 @@ const ServerTable = ({ servers }: { servers: ServerType[] }) => {
             const roomPercentage =
               totalRooms > 0 ? 100 * (roomCount / totalRooms) : 0;
             return (
-              <tr key={s._id}>
-                <td>
-                  <ClipButton text={s._id} />
-                  <code>{s._id}</code>
-                </td>
-                <td>
-                  <ClipButton text={s.hostname} />
-                  <code>{s.hostname}</code>
-                </td>
-                <td>
-                  <ClipButton text={s.pid.toString()} />
-                  <code>{s.pid}</code>
-                </td>
-                <td>{s.updatedAt.toISOString()}</td>
-                <td width="1%">{roomCount}</td>
-                <td>
-                  <ProgressBar now={roomPercentage} />
-                </td>
-              </tr>
+              <ServerTableRow
+                key={s._id}
+                server={s}
+                roomCount={roomCount}
+                roomPercentage={roomPercentage}
+              />
             );
           })}
         </tbody>
-      </Table>
+      </StyledServerTable>
     </>
   );
 };
@@ -1011,14 +1096,12 @@ const RTCDebugPage = () => {
   const debugInfoLoading = useSubscribe("mediasoup:debug");
   const loading = debugInfoLoading();
 
-  // TODO: consider using useFind once fixed upstream
-  const servers = useTracker(
-    () => Servers.find({}, { sort: { hostname: 1, pid: 1 } }).fetch(),
+  const servers = useObservedFind(
+    () => Servers.find({}, { sort: { hostname: 1, pid: 1 } }),
     [],
   );
-  // TODO: consider using useFind once fixed upstream
-  const rooms = useTracker(
-    () => Rooms.find({}, { sort: { createdAt: 1 } }).fetch(),
+  const rooms = useObservedFind(
+    () => Rooms.find({}, { sort: { createdAt: 1 } }),
     [],
   );
   const callIds = useMemo(() => rooms.map((r) => r.call), [rooms]);

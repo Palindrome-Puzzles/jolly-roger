@@ -10,11 +10,12 @@ import DocumentActivities from "../lib/models/DocumentActivities";
 import Documents from "../lib/models/Documents";
 import MeteorUsers from "../lib/models/MeteorUsers";
 import Settings from "../lib/models/Settings";
-import UserStatuses, { UserStatus } from "../lib/models/UserStatuses";
+import { PASSIVE_VIEWER_WINDOW_MS } from "../lib/presenceStatus";
 import roundedTime from "../lib/roundedTime";
 import GoogleClient from "./googleClientRefresher";
 import ignoringDuplicateKeyErrors from "./ignoringDuplicateKeyErrors";
 import DriveActivityLatests from "./models/DriveActivityLatests";
+import recordPuzzleStatus from "./recordPuzzleStatus";
 import withLock, { PREEMPT_TIMEOUT } from "./withLock";
 
 async function recordDriveChanges(
@@ -27,8 +28,13 @@ async function recordDriveChanges(
   // In all likelihood, we will only have one of each of these, but for
   // completeness we'll record the full cartesian product
   for (const fileId of fileIds) {
-    const document = await Documents.findOneAsync({ "value.id": fileId });
-    if (!document) {
+    const document = await Documents.findOneAsync({
+      provider: "google",
+      "value.id": fileId,
+    });
+    // Only puzzle documents feed presence
+    const puzzle = document?.puzzle;
+    if (!document || !puzzle) {
       continue;
     }
 
@@ -50,28 +56,33 @@ async function recordDriveChanges(
         { sort: { createdAt: 1 } },
       );
 
-      await ignoringDuplicateKeyErrors(async () => {
-        await DocumentActivities.insertAsync({
+      const inserted = await ignoringDuplicateKeyErrors(() =>
+        DocumentActivities.insertAsync({
           ts: time,
           document: document._id,
           hunt: document.hunt,
-          puzzle: document.puzzle,
+          puzzle,
           user: user?._id,
+        }),
+      );
+
+      // The first edit we see from a user in each activity bucket also makes
+      // this the puzzle they're active on. Every poll re-reads the same
+      // trailing window, so an edit that was already recorded (the insert hit
+      // the unique index) mustn't re-stamp the presence row, and nor should
+      // an old edit picked up by a backfill after an outage.
+      if (
+        inserted &&
+        user &&
+        Date.now() - ts.getTime() < PASSIVE_VIEWER_WINDOW_MS
+      ) {
+        await recordPuzzleStatus({
+          hunt: document.hunt,
+          user: user._id,
+          puzzle,
+          status: "document",
         });
-        await UserStatuses.upsertAsync(
-          {
-            user: user?._id,
-            type: "puzzleStatus",
-            hunt: document.hunt,
-          },
-          {
-            $set: {
-              status: "document",
-              puzzle: document.puzzle,
-            },
-          },
-        );
-      });
+      }
     }
   }
 }
@@ -125,19 +136,19 @@ async function fetchDriveActivity() {
         // and one actor, but we handle receiving more than one of both just in
         // case.
         const documentIds = [
-          ...activity.targets.reduce<Set<string>>((acc, target) => {
+          ...activity.targets.reduce((acc, target) => {
             if (target.driveItem?.name?.startsWith("items/")) {
-              acc.add(target.driveItem.name.substring("items/".length));
+              acc.add(target.driveItem.name.slice("items/".length));
             }
 
             return acc;
-          }, new Set()),
+          }, new Set<string>()),
         ];
 
         const actorIds = [
-          ...activity.actors.reduce<Set<string>>((acc, actor) => {
+          ...activity.actors.reduce((acc, actor) => {
             if (actor.user?.knownUser?.personName?.startsWith("people/")) {
-              const actorId = actor.user.knownUser.personName.substring(
+              const actorId = actor.user.knownUser.personName.slice(
                 "people/".length,
               );
               // Exclude edits made by the server drive user, since these aren't actual user edits.
@@ -147,7 +158,7 @@ async function fetchDriveActivity() {
             }
 
             return acc;
-          }, new Set()),
+          }, new Set<string>()),
         ];
 
         await recordDriveChanges(ts, documentIds, actorIds);
@@ -168,7 +179,7 @@ async function fetchDriveActivity() {
 
 const FEATURE_FLAG_NAME = "disable.gdrive_document_activity";
 
-async function featureFlagChanged() {
+function featureFlagChanged() {
   return new Promise<void>((resolve, reject) => {
     let handleThunk: Meteor.LiveQueryHandle | undefined;
     const callback = () => {
@@ -222,9 +233,9 @@ async function fetchActivityLoop() {
           await fetchDriveActivity();
 
           // Wake up every 5 seconds (+/- 1 second of jitter)
-          const sleep = await setTimeout(
-            4 * 1000 + Math.random() * 2 * 1000,
-          ).then(() => false);
+          const sleep = setTimeout(4 * 1000 + Math.random() * 2 * 1000).then(
+            () => false,
+          );
           const renewalFailed = await Promise.race([sleep, renewalFailure]);
           if (renewalFailed) {
             return; // from withLock

@@ -1,8 +1,8 @@
 import { Accounts } from "meteor/accounts-base";
 import { check, Match } from "meteor/check";
-import { Google } from "meteor/google-oauth";
 import { Meteor } from "meteor/meteor";
 import Mustache from "mustache";
+import { z } from "zod";
 import Logger from "../Logger";
 import type { LoginOptions } from "../lib/loginOptions";
 import Hunts from "../lib/models/Hunts";
@@ -10,6 +10,9 @@ import InvitationCodes from "../lib/models/InvitationCodes";
 import MeteorUsers from "../lib/models/MeteorUsers";
 import type { SettingType } from "../lib/models/Settings";
 import Settings from "../lib/models/Settings";
+import { primaryEmail } from "../lib/models/User";
+import accountForGoogleInvitation from "./accountForGoogleInvitation";
+import retrieveOAuthCredential from "./retrieveOAuthCredential";
 
 type LoginInfo = {
   type: string;
@@ -35,7 +38,7 @@ const summaryFromLoginInfo = function (info: LoginInfo) {
          user object already reflects the changed state. Womp womp */
       return {
         msg: "User reset password and logged in",
-        email: info?.user?.emails?.[0]?.address,
+        email: info?.user ? primaryEmail(info.user) : undefined,
       };
     default:
       Logger.info("Received login hook from unknown method", {
@@ -43,10 +46,42 @@ const summaryFromLoginInfo = function (info: LoginInfo) {
       });
       return {
         msg: "User logged in by unknown method",
-        email: info?.user?.emails?.[0]?.address,
+        email: info?.user ? primaryEmail(info.user) : undefined,
         method: info.methodName,
       };
   }
+};
+
+const GoogleIdentity = z.object({
+  id: z.string(),
+  email: z.string(),
+  // Whether Google has checked the address, which decides whether an
+  // invitation may link an existing account by it
+  verified_email: z.boolean().optional(),
+  name: z.string().optional(),
+  picture: z.string().optional(),
+});
+
+const retrieveGoogleIdentity = async ({
+  key,
+  secret,
+}: {
+  key: string;
+  secret: string;
+}) => {
+  const identity = await retrieveOAuthCredential(
+    "google",
+    key,
+    secret,
+    GoogleIdentity,
+  );
+  if (!identity) {
+    throw new Meteor.Error(
+      400,
+      "Google credential not found. Please try signing in again.",
+    );
+  }
+  return identity;
 };
 
 Accounts.registerLoginHandler(async (options: LoginOptions) => {
@@ -66,7 +101,7 @@ Accounts.registerLoginHandler(async (options: LoginOptions) => {
     }),
   });
 
-  // If an invitation code is provided, create a new user if needed.
+  // If an invitation code is provided, find or create the user's account.
   // We don't actually add the user to the hunt here - that should be handled once the user is
   // signed in and redirected to the /join URL they originally tried to access.
   if (options.allowAutoProvision) {
@@ -91,31 +126,25 @@ Accounts.registerLoginHandler(async (options: LoginOptions) => {
       throw new Meteor.Error(404, "Hunt does not exist for invitation");
     }
 
-    // Google credentials were provided - obtain the email from the associated account,
-    // create a passwordless account with that email, and link it to the Google account.
-    // Also set the initial displayName for the user to their Google account's name.
-    const credential = await Google.retrieveCredential(
-      options.googleCredentials.key,
-      options.googleCredentials.secret,
-    );
-    const { email, id, name, picture } = credential.serviceData;
+    // Google credentials were provided. If no account is linked to the Google
+    // account yet, accountForGoogleInvitation picks one by the Google
+    // account's address (an existing account it can link, or a new
+    // passwordless one) and links it. The Google account's name becomes the
+    // displayName when the account has none.
+    const { email, verified_email, id, name, picture } =
+      await retrieveGoogleIdentity(options.googleCredentials);
     const users = await MeteorUsers.find(
       { googleAccountId: id },
       { limit: 2 },
     ).fetchAsync();
     switch (users.length) {
       case 0: {
-        // Autoprovision a new user
-        const userId = await Accounts.createUserAsync({
+        const userId = await accountForGoogleInvitation({
           email,
-        });
-        await MeteorUsers.updateAsync(userId, {
-          $set: {
-            googleAccount: email,
-            googleAccountId: id,
-            googleProfilePicture: picture,
-            displayName: name,
-          },
+          verifiedByGoogle: verified_email === true,
+          id,
+          name,
+          picture,
         });
         // Tell accounts-base to log the user in.
         return { userId };
@@ -151,11 +180,9 @@ Accounts.registerLoginHandler(async (options: LoginOptions) => {
     );
   }
 
-  const credential = await Google.retrieveCredential(
-    options.googleCredentials.key,
-    options.googleCredentials.secret,
+  const { email, id, picture } = await retrieveGoogleIdentity(
+    options.googleCredentials,
   );
-  const { email, id, picture } = credential.serviceData;
 
   // Attempt to match existing Google users by their linked account ID.
   const users = await MeteorUsers.find(
@@ -189,6 +216,13 @@ Accounts.registerLoginHandler(async (options: LoginOptions) => {
       );
     }
   }
+});
+
+Accounts.validateLoginAttempt((attempt: LoginInfo) => {
+  if (attempt.user?.mergedInto) {
+    throw new Meteor.Error(403, "User not found");
+  }
+  return true;
 });
 
 Accounts.onLogin(async (info: LoginInfo) => {
@@ -227,6 +261,8 @@ Accounts.onLoginFailure((info: LoginInfo) => {
 Accounts.urls.enrollAccount = (token) => Meteor.absoluteUrl(`enroll/${token}`);
 Accounts.urls.resetPassword = (token) =>
   Meteor.absoluteUrl(`reset-password/${token}`);
+Accounts.urls.verifyEmail = (token) =>
+  Meteor.absoluteUrl(`verify-email/${token}`);
 
 const DEFAULT_ENROLL_ACCOUNT_SUBJECT_TEMPLATE =
   "[jolly-roger] You're invited to {{siteName}}";
@@ -269,7 +305,7 @@ const DEFAULT_ENROLL_ACCOUNT_TEMPLATE =
 
 async function makeView(user: Meteor.User, url: string) {
   const hunts = await Hunts.find({ _id: { $in: user.hunts } }).fetchAsync();
-  const email = user?.emails?.[0]?.address;
+  const email = primaryEmail(user);
   const huntNames = hunts.map((h) => h.name);
   const huntNamesCount = huntNames.length;
   const huntNamesCommaSeparated = huntNames.join(", ");

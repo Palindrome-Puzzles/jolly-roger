@@ -1,42 +1,108 @@
 import { Meteor } from "meteor/meteor";
 import type z from "zod";
 import isAdmin, { GLOBAL_SCOPE } from "./isAdmin";
-import type { HuntType } from "./models/Hunts";
+import type { HuntDefaultRole, HuntType } from "./models/Hunts";
 import MeteorUsers from "./models/MeteorUsers";
-import type { Selector } from "./models/Model";
 import type { User } from "./models/User";
+import type { Selector } from "./typedModel/Model";
 
-function huntHasDefaultRole(
-  hunt: Pick<HuntType, "defaultRoles">,
-  role: string,
-): boolean {
-  return hunt.defaultRoles?.includes(role) ?? false;
+type HuntWithDefaultRoles = Pick<HuntType, "_id" | "defaultRoles">;
+
+type UserWithRoles = Pick<Meteor.User, "roles" | "hunts">;
+
+// Default roles apply to members of the hunt only; they are never written to
+// the user's account.
+function defaultRolesForHunt(
+  user: Pick<Meteor.User, "hunts">,
+  hunt: HuntWithDefaultRoles,
+): readonly string[] {
+  if (!user.hunts?.includes(hunt._id)) {
+    return [];
+  }
+  return hunt.defaultRoles ?? [];
 }
 
-function isOperatorForHunt(
-  user: Pick<Meteor.User, "roles">,
-  hunt: HuntType,
+// Whether the hunt grants this role to every member (Hunts.defaultRoles)
+export function huntGrantsRoleByDefault(
+  hunt: Pick<HuntType, "defaultRoles">,
+  role: HuntDefaultRole,
 ): boolean {
+  return hunt.defaultRoles.includes(role);
+}
+
+// A role written to the user's account for this hunt. The hunt's default
+// roles don't count.
+export function userHasAssignedRoleForHunt(
+  user: Pick<Meteor.User, "roles"> | null | undefined,
+  hunt: Pick<HuntType, "_id"> | null | undefined,
+  role: string,
+): boolean {
+  if (!user || !hunt) {
+    return false;
+  }
+
+  return user.roles?.[hunt._id]?.includes(role) ?? false;
+}
+
+// A role the user holds in this hunt, whether assigned to them or granted to
+// every member by the hunt's default roles.
+export function userHasEffectiveRoleForHunt(
+  user: UserWithRoles | null | undefined,
+  hunt: Pick<HuntType, "_id" | "defaultRoles"> | null | undefined,
+  role: string,
+): boolean {
+  if (!user || !hunt) {
+    return false;
+  }
+
   return (
-    huntHasDefaultRole(hunt, "operator") ||
-    (user.roles?.[hunt._id]?.includes("operator") ?? false)
+    userHasAssignedRoleForHunt(user, hunt, role) ||
+    defaultRolesForHunt(user, hunt).includes(role)
   );
 }
 
-export function listAllRolesForHunt(
+function isOperatorForHunt(
+  user: UserWithRoles,
+  hunt: Pick<HuntType, "_id" | "defaultRoles">,
+): boolean {
+  return userHasEffectiveRoleForHunt(user, hunt, "operator");
+}
+
+// Global roles plus the roles assigned to the user for this hunt, without the
+// hunt's default roles.
+export function listAssignedRolesForHunt(
   user: Pick<Meteor.User, "roles"> | null | undefined,
   hunt: Pick<HuntType, "_id"> | null | undefined,
 ): string[] {
-  if (!user?.roles || !hunt) {
+  if (!user || !hunt) {
     return [];
   }
 
-  return [...(user.roles[GLOBAL_SCOPE] ?? []), ...(user.roles[hunt._id] ?? [])];
+  const roles = new Set([
+    ...(user.roles?.[GLOBAL_SCOPE] ?? []),
+    ...(user.roles?.[hunt._id] ?? []),
+  ]);
+  return [...roles];
+}
+
+export function listAllRolesForHunt(
+  user: UserWithRoles | null | undefined,
+  hunt: HuntWithDefaultRoles | null | undefined,
+): string[] {
+  if (!user || !hunt) {
+    return [];
+  }
+
+  const roles = new Set([
+    ...listAssignedRolesForHunt(user, hunt),
+    ...defaultRolesForHunt(user, hunt),
+  ]);
+  return [...roles];
 }
 
 export function userIsOperatorForHunt(
-  user: Pick<Meteor.User, "roles"> | null | undefined,
-  hunt: Pick<HuntType, "_id"> | null | undefined,
+  user: UserWithRoles | null | undefined,
+  hunt: Pick<HuntType, "_id" | "defaultRoles"> | null | undefined,
 ): boolean {
   if (!user || !hunt) {
     return false;
@@ -45,6 +111,9 @@ export function userIsOperatorForHunt(
   return isOperatorForHunt(user, hunt);
 }
 
+// Assigned operator roles only, on purpose: the pending-guess feed follows
+// this, and a hunt that makes every member an operator by default shouldn't
+// send every member every guess.
 export function huntsUserIsOperatorFor(
   user: Pick<Meteor.User, "roles"> | null | undefined,
 ): Set<string> {
@@ -63,6 +132,9 @@ export function huntsUserIsOperatorFor(
     }, new Set<string>());
 }
 
+// Matches assigned operators only, on purpose: @operator mentions fall back to
+// everyone this finds, and a hunt that makes every member an operator by
+// default shouldn't ping every member.
 export function queryOperatorsForHunt(
   hunt: Pick<HuntType, "_id">,
 ): Selector<z.output<typeof User>> {
@@ -71,9 +143,9 @@ export function queryOperatorsForHunt(
   };
 }
 
-// admins and operators are always allowed to join someone to a hunt
-// non-admins can if they are a member of that hunt
-// already and if the hunt allows open signups.
+// Admins are always allowed to join someone to a hunt. Everyone else
+// (operators included) can only do so if they are already a member of that
+// hunt and the hunt allows open signups.
 export function userMayAddUsersToHunt(
   user: Pick<Meteor.User, "roles" | "hunts"> | null | undefined,
   hunt: Pick<HuntType, "_id" | "openSignups"> | null | undefined,
@@ -100,6 +172,8 @@ export function userMayAddUsersToHunt(
   return hunt.openSignups;
 }
 
+// Only admins may generate or clear invitation links, since anyone holding
+// the link can join the hunt.
 export function userMayUpdateHuntInvitationCode(
   user: Pick<Meteor.User, "roles"> | null | undefined,
   hunt: Pick<HuntType, "_id"> | null | undefined,
@@ -108,17 +182,13 @@ export function userMayUpdateHuntInvitationCode(
     return false;
   }
 
-  if (isAdmin(user)) {
-    return true;
-  }
-
-  return false;
+  return isAdmin(user);
 }
 
 // Admins and operators may add announcements to a hunt.
 export function userMayAddAnnouncementToHunt(
-  user: Pick<Meteor.User, "roles"> | null | undefined,
-  hunt: Pick<HuntType, "_id"> | null | undefined,
+  user: UserWithRoles | null | undefined,
+  hunt: Pick<HuntType, "_id" | "defaultRoles"> | null | undefined,
 ): boolean {
   if (!user || !hunt) {
     return false;
@@ -135,8 +205,11 @@ export function userMayAddAnnouncementToHunt(
   return false;
 }
 
+// Only admins and assigned operators may grant or revoke operator roles.
+// Default roles don't count here, on purpose: they would let any member of
+// such a hunt write a persistent role that outlives the hunt's configuration.
 export function userMayMakeOperatorForHunt(
-  user: Pick<Meteor.User, "roles"> | null | undefined,
+  user: UserWithRoles | null | undefined,
   hunt: Pick<HuntType, "_id"> | null | undefined,
 ): boolean {
   if (!user || !hunt) {
@@ -147,35 +220,12 @@ export function userMayMakeOperatorForHunt(
     return true;
   }
 
-  if (isOperatorForHunt(user, hunt)) {
-    return true;
-  }
-
-  return false;
+  return userHasAssignedRoleForHunt(user, hunt, "operator");
 }
 
 export function userMaySeeUserInfoForHunt(
-  user: Pick<Meteor.User, "roles"> | null | undefined,
-  hunt: Pick<HuntType, "_id"> | null | undefined,
-): boolean {
-  if (!user || !hunt) {
-    return false;
-  }
-
-  if (isAdmin(user)) {
-    return true;
-  }
-
-  if (isOperatorForHunt(user, hunt)) {
-    return true;
-  }
-
-  return false;
-}
-
-export function userMayBulkAddToHunt(
-  user: Pick<Meteor.User, "roles"> | null | undefined,
-  hunt: Pick<HuntType, "_id"> | null | undefined,
+  user: UserWithRoles | null | undefined,
+  hunt: Pick<HuntType, "_id" | "defaultRoles"> | null | undefined,
 ): boolean {
   if (!user || !hunt) {
     return false;
@@ -212,6 +262,12 @@ export function userMayConfigureGdrive(
   return isAdmin(user);
 }
 
+export function userMayConfigureBoard(
+  user: Pick<Meteor.User, "roles"> | null | undefined,
+): boolean {
+  return isAdmin(user);
+}
+
 export function userMayConfigureGoogleOAuth(
   user: Pick<Meteor.User, "roles"> | null | undefined,
 ): boolean {
@@ -242,7 +298,25 @@ export function userMayConfigureEmailBranding(
   return isAdmin(user);
 }
 
+export function userMayConfigureServerLanguage(
+  user: Pick<Meteor.User, "roles"> | null | undefined,
+): boolean {
+  return isAdmin(user);
+}
+
 export function userMayConfigureTeamName(
+  user: Pick<Meteor.User, "roles"> | null | undefined,
+): boolean {
+  return isAdmin(user);
+}
+
+export function userMayConfigureDefaultHuntTags(
+  user: Pick<Meteor.User, "roles"> | null | undefined,
+): boolean {
+  return isAdmin(user);
+}
+
+export function userMayConfigureTagSynonyms(
   user: Pick<Meteor.User, "roles"> | null | undefined,
 ): boolean {
   return isAdmin(user);
@@ -255,8 +329,8 @@ export function userMayConfigureAssets(
 }
 
 export function userMayUpdateGuessesForHunt(
-  user: Pick<Meteor.User, "roles"> | null | undefined,
-  hunt: Pick<HuntType, "_id"> | null | undefined,
+  user: UserWithRoles | null | undefined,
+  hunt: Pick<HuntType, "_id" | "defaultRoles"> | null | undefined,
 ): boolean {
   if (!user || !hunt) {
     return false;
@@ -271,8 +345,8 @@ export function userMayUpdateGuessesForHunt(
 }
 
 export function userMayWritePuzzlesForHunt(
-  user: Pick<Meteor.User, "roles"> | null | undefined,
-  hunt: Pick<HuntType, "_id"> | null | undefined,
+  user: UserWithRoles | null | undefined,
+  hunt: Pick<HuntType, "_id" | "defaultRoles"> | null | undefined,
 ): boolean {
   if (!user || !hunt) {
     return false;
@@ -286,6 +360,15 @@ export function userMayWritePuzzlesForHunt(
   return false;
 }
 
+export function userMayWritePuzzlesForAnyHunt(
+  user: Pick<Meteor.User, "roles"> | null | undefined,
+): boolean {
+  if (!user) {
+    return false;
+  }
+  return isAdmin(user) || huntsUserIsOperatorFor(user).size > 0;
+}
+
 export function userMayCreateHunt(
   user: Pick<Meteor.User, "roles"> | null | undefined,
 ): boolean {
@@ -297,6 +380,14 @@ export function userMayUpdateHunt(
   _hunt: Pick<HuntType, "_id"> | null | undefined,
 ): boolean {
   // TODO: make this driven by if you're an operator of the hunt in question
+  return isAdmin(user);
+}
+
+export function userMayPurgeHunt(
+  user: Pick<Meteor.User, "roles"> | null | undefined,
+  _hunt: Pick<HuntType, "_id"> | null | undefined,
+): boolean {
+  // TODO: make this driven by if you're an owner of the hunt in question
   return isAdmin(user);
 }
 

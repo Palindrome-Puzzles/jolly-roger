@@ -1,9 +1,9 @@
 import { Accounts } from "meteor/accounts-base";
 import { Meteor } from "meteor/meteor";
-import type { FormEvent } from "react";
+import type { SubmitEvent } from "react";
 import { useCallback, useState } from "react";
 import Button from "react-bootstrap/Button";
-import { useParams } from "react-router-dom";
+import { useParams } from "react-router";
 import {
   AccountFormFrame,
   AccountFormSubmitState,
@@ -13,9 +13,7 @@ import {
 const PasswordResetForm = () => {
   const token = useParams<"token">().token!;
 
-  const [submitState, setSubmitState] = useState<AccountFormSubmitState>(
-    AccountFormSubmitState.IDLE,
-  );
+  const [submitState, setSubmitState] = useState(AccountFormSubmitState.IDLE);
   const [errorMessage, setErrorMessage] = useState<string | undefined>(
     undefined,
   );
@@ -28,11 +26,11 @@ const PasswordResetForm = () => {
   });
 
   const onSubmit = useCallback(
-    (e: FormEvent<HTMLFormElement>) => {
+    (e: SubmitEvent<HTMLFormElement>) => {
       e.preventDefault();
       if (submitState !== AccountFormSubmitState.SUBMITTING) {
         setSubmitState(AccountFormSubmitState.SUBMITTING);
-        void Accounts.resetPassword(token, password, (error?: Error) => {
+        Accounts.resetPassword(token, password, (error?: Error) => {
           if (error) {
             setSubmitState(AccountFormSubmitState.FAILED);
             setErrorMessage(

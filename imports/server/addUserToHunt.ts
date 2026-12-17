@@ -1,6 +1,5 @@
 import { Accounts } from "meteor/accounts-base";
 import { Email } from "meteor/email";
-import type { User } from "meteor/meteor";
 import { Meteor } from "meteor/meteor";
 import Mustache from "mustache";
 import Flags from "../Flags";
@@ -8,8 +7,9 @@ import Logger from "../Logger";
 import type { HuntType } from "../lib/models/Hunts";
 import MeteorUsers from "../lib/models/MeteorUsers";
 import Settings from "../lib/models/Settings";
+import { primaryEmail } from "../lib/models/User";
 import addUsersToDiscordRole from "./addUsersToDiscordRole";
-import { ensureHuntFolderPermission } from "./gdrive";
+import { queueHuntFolderPermission } from "./gdrive";
 import List from "./List";
 
 const DEFAULT_EXISTING_JOIN_SUBJECT =
@@ -60,7 +60,7 @@ function renderExistingJoinEmail(
   hunt: HuntType,
   joinerName: string | undefined,
 ) {
-  const email = user?.emails?.[0]?.address;
+  const email = user ? primaryEmail(user) : undefined;
   const view = {
     siteName: Accounts.emailTemplates.siteName,
     joinerName,
@@ -86,30 +86,21 @@ export default async function addUserToHunt({
   email: string;
   invitedBy: string;
 }) {
-  const huntId = hunt._id;
-  Logger.info("Adding user to hunt", { invitedBy, email, huntId });
-  let joineeUser: User | undefined | null =
-    await Accounts.findUserByEmail(email);
-  Logger.info("joineeUser", { joineeUser });
-
+  let joineeUser = await Accounts.findUserByEmail(email);
   const newUser = joineeUser === undefined;
   if (!joineeUser) {
-    Logger.info("Creating new user for invitation", { email });
     const joineeUserId = await Accounts.createUserAsync({ email });
     joineeUser = await MeteorUsers.findOneAsync(joineeUserId);
   }
   if (!joineeUser?._id) {
-    Logger.info(email);
-    Logger.info(JSON.stringify(joineeUser));
-    Logger.error("We somehow still don't have a user");
-    throw new Meteor.Error(500, "Something has gone terribly wrong", email);
+    throw new Meteor.Error(500, "Something has gone terribly wrong");
   }
 
-  if (joineeUser.hunts?.includes(huntId)) {
+  if (joineeUser.hunts?.includes(hunt._id)) {
     Logger.info("Tried to add user to hunt but they were already a member", {
       joiner: invitedBy,
       joinee: joineeUser._id,
-      hunt: huntId,
+      hunt: hunt._id,
     });
     return;
   }
@@ -117,27 +108,26 @@ export default async function addUserToHunt({
   Logger.info("Adding user to hunt", {
     joiner: invitedBy,
     joinee: joineeUser._id,
-    hunt: huntId,
+    hunt: hunt._id,
   });
   await MeteorUsers.updateAsync(joineeUser._id, {
-    $addToSet: { hunts: { $each: [huntId] } },
+    $addToSet: { hunts: { $each: [hunt._id] } },
   });
-
   const joineeEmails = (joineeUser.emails ?? []).map((e) => e.address);
 
-  hunt.mailingLists.forEach((listName) => {
+  for (const listName of hunt.mailingLists) {
     const list = new List(listName);
-    joineeEmails.forEach((joineeEmail) => {
-      if (!list.add(joineeEmail)) {
+    for (const joineeEmail of joineeEmails) {
+      if (!(await list.add(joineeEmail))) {
         Logger.info("Unable to add user to list", {
           joineeEmail,
           list: listName,
         });
       }
-    });
-  });
+    }
+  }
 
-  await addUsersToDiscordRole([joineeUser._id], huntId);
+  await addUsersToDiscordRole([joineeUser._id], hunt._id);
 
   if (newUser) {
     await Accounts.sendEnrollmentEmail(joineeUser._id);
@@ -172,7 +162,7 @@ export default async function addUserToHunt({
       !(await Flags.activeAsync("disable.gdrive_permissions")) &&
       joineeUser.googleAccount
     ) {
-      await ensureHuntFolderPermission(
+      queueHuntFolderPermission(
         hunt._id,
         joineeUser._id,
         joineeUser.googleAccount,

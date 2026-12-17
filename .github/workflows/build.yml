@@ -1,12 +1,12 @@
 name: Build and test Docker image
 
-# Run builds on main commits and when PRs are opened or updated
+# Run builds on main commits, release tags and PRs (images are only pushed from main)
 on:
   push:
-    tags:
-      - "v*.*.*"
     branches:
       - main
+    tags:
+      - "v*.*.*"
   pull_request:
 
 env:
@@ -25,25 +25,45 @@ jobs:
   test:
     name: Run linters and tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: actions/checkout@v7
         with:
-          install: true # make buildx the default
+          # Full history so tests/check_docs.mts can see when documented files changed.
+          fetch-depth: 0
+      - name: Fetch PR merge base
+        if: github.event_name == 'pull_request'
+        run: git fetch --no-tags origin ${{ github.event.pull_request.base.sha }} --depth=1
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker
+      - name: Sanitize ref name for cache tag
+        id: cache-ref
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: echo "ref=$(echo "$REF_NAME" | sed 's/[^a-zA-Z0-9._-]/-/g')" >> "$GITHUB_OUTPUT"
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build test environment Docker image
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: test
-          load: true
-          cache-from: type=gha,scope=linux/amd64
+          cache-from: |
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-amd64-${{ steps.cache-ref.outputs.ref }}
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-amd64-main
       - name: Enable problem matchers
         run: |
           echo "::add-matcher::${{ github.workspace }}/.github/problem-matchers/tsc.json"
-          echo "::add-matcher::${{ github.workspace }}/.github/problem-matchers/eslint.json"
           echo "::add-matcher::${{ github.workspace }}/.github/problem-matchers/stylelint.json"
       - name: Run tests
         run: |
@@ -58,9 +78,11 @@ jobs:
           - platform: linux/amd64
             runner: ubuntu-latest
             artifact: digests-amd64
+            cache-tag: buildcache-amd64
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
             artifact: digests-arm64
+            cache-tag: buildcache-arm64
     # The runs-on declaration also specifies the architecture
     runs-on: ${{ matrix.runner }}
     name: Build production image for ${{ matrix.platform }}
@@ -69,68 +91,97 @@ jobs:
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
         with:
           install: true # make buildx the default
       - name: Extract metadata for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+      - name: Sanitize ref name for cache tag
+        id: cache-ref
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: echo "ref=$(echo "$REF_NAME" | sed 's/[^a-zA-Z0-9._-]/-/g')" >> "$GITHUB_OUTPUT"
       - name: Log in to the Container registry
-        if: github.ref == 'refs/heads/main'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build production Docker image
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push=${{ github.ref == 'refs/heads/main' }},push-by-digest=true,name-canonical=true,oci-mediatypes=true
-          cache-from: type=gha,scope=${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.platform }} # mode=max means cache intermediate images
+          cache-from: |
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ matrix.cache-tag }}-${{ steps.cache-ref.outputs.ref }}
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ matrix.cache-tag }}-main
+          # With PRs from forks, the GITHUB_TOKEN gets downgraded to packages:
+          # read, so don't push to the build cache, since it will fail. (Note
+          # that github.event.pull_request is null for non-PR events, hence the
+          # dual check.)
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=registry,ref={0}/{1}:{2}-{3},mode=max', env.REGISTRY, env.IMAGE_NAME, matrix.cache-tag, steps.cache-ref.outputs.ref) || '' }}
           build-args: |
             METEOR_GIT_COMMIT_HASH=${{ github.sha }}
+            SOURCE_REPOSITORY=https://github.com/${{ github.repository }}
       - name: Export digest
         run: |
           mkdir -p ${{ runner.temp }}/digests
           echo "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}" >> ${{ runner.temp }}/digests/digest
       - name: Upload digest
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/digests/digest
           if-no-files-found: error
           retention-days: 1
 
+  # The merge check is a gate on the rest of CI passing. For PRs and non-main
+  # builds, it does virtually nothing, but fails if any of the dependencies
+  # fail. Since it's configured as a required status check, this makes PRs
+  # unmergeable.
+  #
+  # On main, it merges the platform-specific images into a single multi-arch
+  # manifest and pushes it. If the earlier CI steps fail, though, it fails
+  # before a potentially broken image can get pushed to the registry.
   merge:
     name: Merge Docker image manifests
     needs:
       - build
       # Don't merge if tests failed
       - test
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
+      - name: Require build and test to have succeeded
+        env:
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          if [[ "$BUILD" != success || "$TEST" != success ]]; then
+            echo "::error::build=$BUILD test=$TEST; both must succeed to merge"
+            exit 1
+          fi
       - name: Download digests
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           pattern: digests-*
           path: ${{ runner.temp }}/digests
       - name: Extract metadata for Docker
         id: meta
         if: github.ref == 'refs/heads/main'
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: |
@@ -139,7 +190,7 @@ jobs:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: index
       - name: Log in to the Container registry
         if: github.ref == 'refs/heads/main'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}

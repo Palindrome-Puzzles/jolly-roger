@@ -1,4 +1,4 @@
-import { check, Match } from "meteor/check";
+import { check } from "meteor/check";
 import { Meteor } from "meteor/meteor";
 import type { Mongo } from "meteor/mongo";
 import Logger from "../../Logger";
@@ -8,44 +8,27 @@ import type { PuzzleType } from "../../lib/models/Puzzles";
 import Puzzles from "../../lib/models/Puzzles";
 import { userMayWritePuzzlesForHunt } from "../../lib/permission_stubs";
 import updatePuzzle from "../../methods/updatePuzzle";
+import assertNotWhiteboardPuzzle from "../assertNotWhiteboardPuzzle";
 import GlobalHooks from "../GlobalHooks";
-import { ensureDocument, renameDocument } from "../gdrive";
-import getOrCreateTagByName from "../getOrCreateTagByName";
-import getTeamName from "../getTeamName";
+import { ensureDocument, puzzleDocumentName, renameDocument } from "../gdrive";
+import { getOrCreateTagsByName } from "../getOrCreateTagByName";
 import defineMethod from "./defineMethod";
 
+type OptionalPuzzleField = "url" | "completedWithNoAnswer" | "lockedSummary";
+
 defineMethod(updatePuzzle, {
-  validate(arg) {
-    check(arg, {
-      puzzleId: String,
-      title: String,
-      url: Match.Optional(String),
-      tags: [String],
-      expectedAnswerCount: Number,
-      // We accept this argument since it's provided by the form, but it's not checked here - only
-      // during puzzle creation, to avoid duplicates when creating new puzzles.
-      allowDuplicateUrls: Match.Optional(Boolean),
-      locked: Match.Optional(Boolean),
-      lockedSummary: Match.Optional(String),
-      completedWithNoAnswer: Match.Optional(Boolean),
-      markedComplete: Match.Optional(Boolean),
-    });
-
-    return arg;
-  },
-
   async run({
     puzzleId,
     title,
     url,
     tags,
     expectedAnswerCount,
+    completedWithNoAnswer,
     locked,
     lockedSummary,
-    completedWithNoAnswer,
-    markedComplete,
   }) {
     check(this.userId, String);
+    await assertNotWhiteboardPuzzle(puzzleId);
 
     const oldPuzzle = await Puzzles.findOneAllowingDeletedAsync(puzzleId);
     if (!oldPuzzle) {
@@ -64,12 +47,15 @@ defineMethod(updatePuzzle, {
       );
     }
 
+    if (locked && !hunt?.allowUnlockablePuzzles) {
+      throw new Meteor.Error(
+        400,
+        `Hunt ${oldPuzzle.hunt} does not allow locked puzzles`,
+      );
+    }
+
     // Look up each tag by name and map them to tag IDs.
-    const tagIds = await Promise.all(
-      tags.map(async (tagName) => {
-        return getOrCreateTagByName(this.userId!, oldPuzzle.hunt, tagName);
-      }),
-    );
+    const tagIds = await getOrCreateTagsByName(oldPuzzle.hunt, tags);
 
     Logger.info("Updating a puzzle", {
       hunt: oldPuzzle.hunt,
@@ -77,64 +63,93 @@ defineMethod(updatePuzzle, {
       title,
       expectedAnswerCount,
       completedWithNoAnswer,
-      markedComplete,
+      locked,
     });
 
     const update: Mongo.Modifier<PuzzleType> = {
       $set: {
         title,
         expectedAnswerCount,
-        tags: [...new Set(tagIds)],
+        tags: tagIds,
       },
     };
-    if (locked !== undefined) {
-      if (locked) {
-        update.$set!.locked = true;
-      } else {
-        update.$unset = { ...update.$unset, locked: "" };
-      }
-    }
-    if (lockedSummary !== undefined) {
-      if (lockedSummary) {
-        update.$set!.lockedSummary = lockedSummary;
-      } else {
-        update.$unset = { ...update.$unset, lockedSummary: "" };
-      }
-    }
+    // Every cleared optional field lands in the one $unset, so clearing
+    // several at once works.
+    const unset = (field: OptionalPuzzleField) => {
+      update.$unset = { ...update.$unset, [field]: "" };
+    };
+
     if (url) {
       update.$set = { ...update.$set, url };
     } else {
-      update.$unset = { url: "" };
+      unset("url");
     }
-    if (completedWithNoAnswer !== undefined) {
+    if (completedWithNoAnswer) {
       update.$set = { ...update.$set, completedWithNoAnswer };
     } else {
-      update.$unset = { ...update.$unset, completedWithNoAnswer: "" };
+      unset("completedWithNoAnswer");
     }
-    if (markedComplete !== undefined) {
-      update.$set = { ...update.$set, markedComplete };
-    } else {
-      update.$unset = { ...update.$unset, markedComplete: "" };
+    // Marking a puzzle done without an answer, or taking that back, is when
+    // it was solved as far as the board's feeder order goes.
+    if (!!completedWithNoAnswer !== !!oldPuzzle.completedWithNoAnswer) {
+      update.$set = { ...update.$set, answersUpdatedAt: new Date() };
+    }
+    // Omitting `locked` leaves the lock as it was, so callers that don't know
+    // about locked puzzles can't unlock one by accident.
+    if (locked) {
+      update.$set = { ...update.$set, locked };
+      const trimmedSummary = lockedSummary?.trim();
+      if (trimmedSummary) {
+        update.$set = { ...update.$set, lockedSummary: trimmedSummary };
+      } else {
+        unset("lockedSummary");
+      }
     }
     await Puzzles.updateAsync(puzzleId, update);
+
+    // Unlocking clears the lock in its own update, and only if it's still
+    // there, so when two unlocks race (this and Puzzles.methods.unlock, say)
+    // only the one that clears it announces the puzzle.
+    let unlocked = false;
+    if (locked === false) {
+      const cleared = await Puzzles.updateAsync(
+        { _id: puzzleId, locked: true },
+        { $unset: { locked: "", lockedSummary: "" } },
+      );
+      unlocked = cleared > 0;
+    }
 
     // Run any puzzle update hooks
     Meteor.defer(() => {
       void GlobalHooks.runPuzzleUpdatedHooks(puzzleId, oldPuzzle);
     });
 
+    // Unlocking through the edit form skips the chat announcement that
+    // Puzzles.methods.unlock posts, but the puzzle still needs announcing to
+    // the world now that it exists. Operators can edit deleted puzzles too,
+    // and those stay unannounced.
+    if (unlocked && !oldPuzzle.deleted) {
+      Meteor.defer(() => {
+        void GlobalHooks.runPuzzleCreatedHooks(puzzleId);
+      });
+    }
+
     if (oldPuzzle.title !== title) {
-      Meteor.defer(
-        Meteor.bindEnvironment(async () => {
-          const doc = await ensureDocument(this.userId!, {
+      Meteor.defer(() => {
+        (async () => {
+          const doc = await ensureDocument({
             _id: puzzleId,
             title,
             hunt: oldPuzzle.hunt,
           });
-          const teamName = await getTeamName();
-          await renameDocument(doc.value.id, `${title}: ${teamName}`);
-        }),
-      );
+          await renameDocument(doc.value.id, puzzleDocumentName(title));
+        })().catch((error) => {
+          Logger.error("Error renaming puzzle document", {
+            puzzle: puzzleId,
+            error,
+          });
+        });
+      });
     }
   },
 });

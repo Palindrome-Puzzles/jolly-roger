@@ -1,91 +1,62 @@
-import { Meteor } from "meteor/meteor";
-import { useSubscribe, useTracker } from "meteor/react-meteor-data";
-import { Alert, AlertHeading } from "react-bootstrap";
-import styled from "styled-components";
-import isAdmin from "../../lib/isAdmin";
+import { useTracker } from "meteor/react-meteor-data";
+import Alert from "react-bootstrap/Alert";
+import { useTranslation } from "react-i18next";
 import Hunts from "../../lib/models/Hunts";
-import MeteorUsers from "../../lib/models/MeteorUsers";
 import huntsAll from "../../lib/publications/huntsAll";
 import { useBreadcrumb } from "../hooks/breadcrumb";
+import usePendingInvitees from "../hooks/usePendingInvitees";
 import useTypedSubscribe from "../hooks/useTypedSubscribe";
 import InvitedUserList from "./InvitedUserList";
 
-const ListItemContainer = styled.div`
-  width: 100%;
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: flex-start;
-`;
-
-const RightItems = styled.div`
-  margin-left: auto;
-  padding-right: 0.5rem;
-
-  * {
-    margin: 0 0.25rem;
-  }
-`;
-
 const InvitedUserListPage = () => {
+  const { t } = useTranslation();
+
   useBreadcrumb({
-    title: "Pending Invitations",
+    title: t("invitedUsers.breadcrumbTitle", "Pending invitations"),
     path: "/users/invited",
   });
 
-  const canConfigure = useTracker(() => isAdmin(Meteor.user()), []);
+  const {
+    canView,
+    loading: inviteesLoading,
+    invitees: users,
+  } = usePendingInvitees();
+  const huntsLoading = useTypedSubscribe(canView ? huntsAll : undefined);
+  const loading = inviteesLoading || huntsLoading();
 
-  const profilesLoading = useSubscribe("invitedUsers");
-  const huntsLoading = useTypedSubscribe(huntsAll);
-  const loading = profilesLoading() || huntsLoading();
+  const huntNames = useTracker(() => {
+    return Object.fromEntries(
+      Hunts.find().map((hunt) => [hunt._id, hunt.name]),
+    );
+  }, []);
 
-  const users = useTracker(() => {
-    return loading
-      ? []
-      : MeteorUsers.find(
-          { "services.password.enroll": { $exists: true } },
-          { sort: { createdAt: 1 } },
-        ).fetch();
-  }, [loading]);
-
-  const hunts = useTracker(() => {
-    return loading
-      ? []
-      : Hunts.find({}, { sort: { createdAt: -1 } })
-          .fetch()
-          .reduce((acc, hunt) => {
-            if (!Object.hasOwn(acc, hunt._id)) {
-              acc[hunt._id] = hunt.name;
-            }
-            return acc;
-          }, {});
-  });
-
-  if (!canConfigure) {
+  if (!canView) {
     return (
-      <div>
-        <h1>Not authorized</h1>
-        <p>You don't have access to view this content.</p>
-      </div>
+      <Alert variant="danger">
+        {t(
+          "invitedUsers.notAuthorized",
+          "Only admins can see pending invitations.",
+        )}
+      </Alert>
     );
   }
 
   if (loading) {
-    return <div>loading...</div>;
+    return <div>{t("common.loading", "Loading")}...</div>;
   }
+
   return (
     <div>
-      {users.length === 0 && (
+      <h1>{t("invitedUsers.title", "Pending invitations")}</h1>
+      {users.length === 0 ? (
         <Alert variant="info">
-          <AlertHeading>No pending invitations</AlertHeading>Invite someone from
-          a hunt.
+          {t(
+            "invitedUsers.empty",
+            "Nobody is waiting on an invitation. Invite someone from a hunt's Hunters page.",
+          )}
         </Alert>
-      )}
-      {users.length > 0 && (
-        <>
-          <h2>Pending Invitations</h2>
-          <InvitedUserList users={users} hunts={hunts} />
-        </>
+      ) : (
+        <InvitedUserList users={users} huntNames={huntNames} />
       )}
     </div>
   );

@@ -3,11 +3,17 @@ import { OAuth } from "meteor/oauth";
 import { useTracker } from "meteor/react-meteor-data";
 import { ServiceConfiguration } from "meteor/service-configuration";
 import type React from "react";
-import type { ChangeEvent, ComponentPropsWithRef, FC, FormEvent } from "react";
+import type {
+  ChangeEvent,
+  ComponentPropsWithRef,
+  FC,
+  SubmitEvent,
+} from "react";
 import { useCallback, useId, useState } from "react";
 import Alert from "react-bootstrap/Alert";
 import Button from "react-bootstrap/Button";
 import Form from "react-bootstrap/Form";
+import { useTranslation } from "react-i18next";
 import { styled } from "styled-components";
 import Flags from "../../Flags";
 
@@ -54,16 +60,17 @@ export const useEmailField = ({
   const onEmailChange = useCallback((e: ChangeEvent<HTMLInputElement>) => {
     setEmail(e.target.value);
   }, []);
+  const { t } = useTranslation();
   const controlId = useId();
   return {
     email,
     emailField: (
       <Form.Group className="mb-3" controlId={controlId}>
-        <Form.Label>Email</Form.Label>
+        <Form.Label>{t("common.email", "Email")}</Form.Label>
         <Form.Control
           type="email"
           value={email}
-          placeholder="Email"
+          placeholder={t("common.email", "Email")}
           autoCapitalize="none"
           autoCorrect="off"
           onChange={onEmailChange}
@@ -76,20 +83,21 @@ export const useEmailField = ({
 };
 
 export const usePasswordField = ({ disabled }: { disabled: boolean }) => {
-  const [password, setPassword] = useState<string>("");
+  const [password, setPassword] = useState("");
   const onPasswordChange = useCallback((e: ChangeEvent<HTMLInputElement>) => {
     setPassword(e.target.value);
   }, []);
+  const { t } = useTranslation();
   const controlId = useId();
   return {
     password,
     passwordField: (
       <Form.Group className="mb-3" controlId={controlId}>
-        <Form.Label>Password</Form.Label>
+        <Form.Label>{t("auth.password", "Password")}</Form.Label>
         <Form.Control
           type="password"
           value={password}
-          placeholder="Password"
+          placeholder={t("auth.password", "Password")}
           autoCapitalize="none"
           autoCorrect="off"
           onChange={onPasswordChange}
@@ -123,13 +131,17 @@ export const useGoogleSignInCredentialsField = ({
   const [googleSignInCredentials, setGoogleSignInCredentials] = useState<
     GoogleSignInCredentials | undefined
   >(undefined);
-  const [submitState, setSubmitState] = useState<AccountFormSubmitState>(
-    AccountFormSubmitState.IDLE,
-  );
+  const [submitState, setSubmitState] = useState(AccountFormSubmitState.IDLE);
   const submitting = submitState === AccountFormSubmitState.SUBMITTING;
 
   const requestComplete = useCallback(
-    (token: string) => {
+    (token?: string | Error) => {
+      // An Error means Google isn't configured, in which case we don't show
+      // the button; a missing secret means the user closed the popup
+      if (typeof token !== "string") {
+        setSubmitState(AccountFormSubmitState.IDLE);
+        return;
+      }
       const secret = OAuth._retrieveCredentialSecret(token);
       if (!secret) {
         setSubmitState(AccountFormSubmitState.IDLE);
@@ -168,7 +180,7 @@ export const useGoogleSignInCredentialsField = ({
 };
 
 export const useDisplayNameField = ({ disabled }: { disabled: boolean }) => {
-  const [displayName, setDisplayName] = useState<string>("");
+  const [displayName, setDisplayName] = useState("");
   const onDisplayNameChange = useCallback(
     (e: ChangeEvent<HTMLInputElement>) => {
       setDisplayName(e.target.value);
@@ -197,7 +209,7 @@ export const useDisplayNameField = ({ disabled }: { disabled: boolean }) => {
 };
 
 export const usePhoneNumberField = ({ disabled }: { disabled: boolean }) => {
-  const [phoneNumber, setPhoneNumber] = useState<string>("");
+  const [phoneNumber, setPhoneNumber] = useState("");
   const onPhoneNumberChange = useCallback(
     (e: ChangeEvent<HTMLInputElement>) => {
       setPhoneNumber(e.target.value);
@@ -241,7 +253,7 @@ export const AccountFormFrame = ({
   successMessage?: string;
   errorMessage?: string;
   infoMessage?: string;
-  onSubmitForm: (e: FormEvent<HTMLFormElement>) => void;
+  onSubmitForm: (e: SubmitEvent<HTMLFormElement>) => void;
 }) => {
   return (
     <StyledFormPage>
