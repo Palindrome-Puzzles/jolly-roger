@@ -7,4 +7,4 @@ export const Id =
 // to requiring http or https, and take a fairly inclusive view of what is an
 // acceptable domain name and URL path segment
 export const Url =
-  /^[hH][tT][tT][pP][sS]?:\/\/(?:[^\s/?#@]+@)?(?:(?:[a-zA-Z0-9][a-zA-Z0-9_-]{0,61}[a-zA-Z0-9]?\.)+[a-zA-Z0-9][a-zA-Z0-9_-]{0,61}[a-zA-Z0-9]?\.?|\[[0-9a-fA-F:.]+\])(?::[0-9]{0,5})?(?:[/?#][\s\S]*)?$/;
+  /^[hH][tT][tT][pP][sS]?:\/\/(?:[^\s/?#@]+@)?(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9])?\.?|\[[0-9a-fA-F:.]+\])(?::[0-9]{0,5})?(?:[/?#][\s\S]*)?$/;

@@ -43,7 +43,7 @@ export default function generateTurnConfig(
   const nonce = Random.id();
   const username = `${validUntil}:${nonce}`;
 
-  const hmac = crypto.createHmac("sha1", turnSecret);
+  const hmac = crypto.createHmac("sha256", turnSecret);
   hmac.update(username);
   const credential = hmac.digest("base64");
 
