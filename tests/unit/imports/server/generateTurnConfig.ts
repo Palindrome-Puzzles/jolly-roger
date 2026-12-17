@@ -32,7 +32,7 @@ describe("generateTurnConfig", function () {
     assert.equal(
       config.credential,
       crypto
-        .createHmac("sha256", "sekrit")
+        .createHmac("sha1", "sekrit")
         .update(config.username)
         .digest("base64"),
     );
