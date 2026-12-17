@@ -1,85 +1,48 @@
-import { check } from "meteor/check";
-import { Meteor } from "meteor/meteor";
-import isAdmin from "../../lib/isAdmin";
-import Bookmarks from "../../lib/models/Bookmarks";
+import CallActivities from "../../lib/models/CallActivities";
 import ChatMessages from "../../lib/models/ChatMessages";
 import DocumentActivities from "../../lib/models/DocumentActivities";
-import Guesses from "../../lib/models/Guesses";
+import MeteorUsers from "../../lib/models/MeteorUsers";
 import Puzzles from "../../lib/models/Puzzles";
 import Tags from "../../lib/models/Tags";
 import puzzleHistoryForUser from "../../lib/publications/puzzleHistoryForUser";
-import CallActivities from "../models/CallActivities";
 import definePublication from "./definePublication";
 
+// Everything a user did on one puzzle, for the expanded row on the puzzle
+// history page.
 definePublication(puzzleHistoryForUser, {
-  validate(arg) {
-    check(arg, {
-      userId: String,
-      puzzleId: String,
-    });
-    return arg;
-  },
-
-  async run({ userId, puzzleId }) {
-    if (!this.userId || this.userId !== userId) {
+  async run({ puzzleId }) {
+    if (!this.userId) {
       return [];
     }
 
-    const user = await Meteor.userAsync();
-    const puzzle = puzzleId;
-
-    if (userId !== user?._id && !isAdmin(user)) {
+    const user = await MeteorUsers.findOneAsync(this.userId);
+    const puzzle = await Puzzles.findOneAsync({
+      _id: puzzleId,
+      hunt: { $in: user?.hunts ?? [] },
+    });
+    if (!puzzle) {
       return [];
     }
-
-    const userHunts = Array.from(new Set(user?.hunts));
-
-    const bookmarks = Bookmarks.find({
-      user: userId,
-      hunt: { $in: userHunts },
-      puzzle,
-    });
-    const callActivities = CallActivities.find({
-      user: userId,
-      hunt: { $in: userHunts },
-      room: puzzleId,
-    });
-    const chatMessages = ChatMessages.find({
-      $or: [{ sender: userId }, { "content.children.userId": userId }],
-      hunt: { $in: userHunts },
-      puzzle,
-    });
-    const documentActivities = DocumentActivities.find({
-      user: userId,
-      hunt: { $in: userHunts },
-      puzzle,
-    });
-
-    const puzzles = Puzzles.find({
-      _id: puzzle,
-      hunt: { $in: userHunts },
-    });
-
-    const allTagIds = (await puzzles.mapAsync((p) => p.tags)).flat();
-
-    const guesses = Guesses.find({
-      puzzle,
-      hunt: { $in: userHunts },
-    });
-
-    const tags = Tags.find({
-      _id: { $in: allTagIds },
-      hunt: { $in: userHunts },
-    });
+    const { hunt } = puzzle;
 
     return [
-      chatMessages,
-      callActivities,
-      documentActivities,
-      bookmarks,
-      puzzles,
-      tags,
-      guesses,
+      Puzzles.find({ _id: puzzleId }),
+      // The whole hunt's tags, so the row keeps up with tags added later
+      Tags.find({ hunt }),
+      CallActivities.find({ user: this.userId, hunt, call: puzzleId }),
+      ChatMessages.find({
+        hunt,
+        puzzle: puzzleId,
+        $or: [
+          { sender: this.userId },
+          {
+            "content.children": {
+              $elemMatch: { type: "mention", userId: this.userId },
+            },
+          },
+        ],
+      }),
+      DocumentActivities.find({ user: this.userId, hunt, puzzle: puzzleId }),
     ];
   },
 });

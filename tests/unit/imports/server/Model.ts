@@ -1,33 +1,35 @@
+import { Meteor } from "meteor/meteor";
 import { Random } from "meteor/random";
 import { assert } from "chai";
 import { z } from "zod";
 import {
   createdTimestamp,
   nonEmptyString,
-  resetClock,
-  setClock,
   stringId,
   updatedTimestamp,
-} from "../../../../imports/lib/models/customTypes";
-import type { MongoRecordZodType } from "../../../../imports/lib/models/generateJsonSchema";
+} from "../../../../imports/lib/typedModel/customTypes";
+import {
+  normalizeIndexOptions,
+  normalizeIndexSpecification,
+} from "../../../../imports/lib/typedModel/indexes";
 import Model, {
+  type InsertModelType,
   type ModelType,
-  modifierIsNotWholeDoc,
-  parseMongoModifierAsync,
-  parseMongoOperationAsync,
-  relaxSchema,
-} from "../../../../imports/lib/models/Model";
+  resetClock,
+  setClock,
+} from "../../../../imports/lib/typedModel/Model";
 import attachSchema from "../../../../imports/server/attachSchema";
 import type AssertTypesEqual from "../../../lib/AssertTypesEqual";
+import withWriteFence from "../../../lib/withWriteFence";
 
 const testModels: Set<Model<any>> = new Set();
 
-async function createTestModel<T extends MongoRecordZodType>(
+async function createTestModel<T extends z.ZodType>(
   schema: T,
 ): Promise<Model<T>> {
   const collectionName = `test_schema_${Random.id()}`;
-  const model = new Model<T>(collectionName, schema);
-  await attachSchema(model.schema, model.collection);
+  const model = new Model(collectionName, schema);
+  await attachSchema(model.schema, model.collection as any);
   testModels.add(model);
   return model;
 }
@@ -38,59 +40,6 @@ describe("Model", function () {
       await model.collection.dropCollectionAsync();
     }
     testModels.clear();
-  });
-
-  describe("bypassSchema", function () {
-    it("works on insert", async function () {
-      const schema = z.object({
-        string: nonEmptyString,
-      });
-      const model = await createTestModel(schema);
-
-      // Make sure the schema is validated by zod...
-      await assert.isRejected(model.insertAsync({} as any), z.ZodError);
-      // ...and mongo
-      await assert.isRejected(
-        model.collection.rawCollection().insertOne({} as any),
-        /Document failed validation/,
-      );
-
-      // But bypassing the schema should work
-      const result = await model.insertAsync({} as any, { bypassSchema: true });
-      assert.isString(result);
-
-      const record = await model.findOneAsync(result);
-      assert.isOk(record);
-      assert.isUndefined(record.string);
-    });
-
-    it("works on update", async function () {
-      const schema = z.object({
-        string: nonEmptyString,
-      });
-      const model = await createTestModel(schema);
-
-      const id = await model.insertAsync({ string: "foo" });
-
-      // Partial updates that don't change "string" are fine. Unsetting it
-      // should be a problem that Mongo catches
-      await assert.isRejected(
-        model.updateAsync(id, { $unset: { string: 1 } }),
-        /Document failed validation/,
-      );
-
-      // But bypassing the schema should work
-      const result = await model.updateAsync(
-        id,
-        { $unset: { string: 1 } },
-        { bypassSchema: true },
-      );
-      assert.equal(result, 1);
-
-      const record = await model.findOneAsync(id);
-      assert.isOk(record);
-      assert.isUndefined(record.string);
-    });
   });
 
   describe("customTypes", function () {
@@ -111,17 +60,18 @@ describe("Model", function () {
           /Document failed validation/,
         );
 
-        // Also ensure the TypeScript type requires the field on output but not input
-        const inputTypeTest: AssertTypesEqual<
-          string | undefined,
-          z.input<typeof schema>["string"]
-        > = true;
-        assert.isTrue(inputTypeTest);
-        const outputTypeTest: AssertTypesEqual<
+        // Make sure that it's required on the model type, but not on the insert
+        // type
+        const recordTypeTest: AssertTypesEqual<
           string,
-          z.output<typeof schema>["string"]
+          ModelType<typeof model>["string"]
         > = true;
-        assert.isTrue(outputTypeTest);
+        assert.isTrue(recordTypeTest);
+        const insertTypeTest: AssertTypesEqual<
+          string | undefined,
+          InsertModelType<(typeof model)["schema"]>["string"]
+        > = true;
+        assert.isTrue(insertTypeTest);
       });
     });
 
@@ -159,6 +109,74 @@ describe("Model", function () {
         assert.isString(record._id);
         assert.instanceOf(record.createdAt, Date);
         assert.instanceOf(record.updatedAt, Date);
+        assert.hasAllKeys(record, ["_id", "createdAt", "updatedAt"]);
+      });
+
+      it("fills in the same fields for a bulk insert", async function () {
+        const initialDate = new Date();
+        setClock(() => initialDate);
+
+        const ids = await model.insertManyAsync([{}, {}]);
+        assert.lengthOf(ids, 2);
+        assert.notEqual(ids[0], ids[1]);
+        for (const id of ids) {
+          const record = (await model.findOneAsync(id))!;
+          assert.isOk(record);
+          assert.hasAllKeys(record, ["_id", "createdAt", "updatedAt"]);
+          assert.deepEqual(record.createdAt, initialDate);
+          assert.deepEqual(record.updatedAt, initialDate);
+        }
+
+        assert.deepEqual(await model.insertManyAsync([]), []);
+      });
+
+      it("tells the invalidation crossbar about a bulk insert", async function () {
+        // The raw driver write bypasses Meteor, so observers without an
+        // oplog only learn of the rows through this notification
+        const notifications: { collection: string }[] = [];
+        const originalRefresh = Meteor.refresh;
+        Meteor.refresh = async (notification) => {
+          notifications.push(notification);
+          await originalRefresh(notification);
+        };
+        try {
+          await model.insertManyAsync([{}, {}]);
+        } finally {
+          Meteor.refresh = originalRefresh;
+        }
+        assert.deepEqual(notifications, [{ collection: model.name }]);
+
+        notifications.length = 0;
+        Meteor.refresh = async (notification) => {
+          notifications.push(notification);
+          await originalRefresh(notification);
+        };
+        try {
+          await model.insertManyAsync([]);
+        } finally {
+          Meteor.refresh = originalRefresh;
+        }
+        assert.isEmpty(notifications, "Nothing was written");
+      });
+
+      it("lets a write fence wait for observers to see a bulk insert", async function () {
+        // The crossbar notification is what makes an observer register its
+        // catch-up with the fence, so once the fence has fired the observer
+        // has processed the rows
+        const seen: string[] = [];
+        const handle = await model
+          .find({})
+          .observeChangesAsync({ added: (id) => seen.push(id) });
+        try {
+          seen.length = 0;
+          let ids: string[] = [];
+          await withWriteFence(async () => {
+            ids = await model.insertManyAsync([{}, {}]);
+          });
+          assert.includeMembers(seen, ids);
+        } finally {
+          handle.stop();
+        }
       });
 
       it("only updates updatedAt on update", async function () {
@@ -171,6 +189,7 @@ describe("Model", function () {
         assert.isOk(record);
         assert.deepEqual(record.createdAt, initialDate);
         assert.deepEqual(record.updatedAt, initialDate);
+        assert.hasAllKeys(record, ["_id", "createdAt", "updatedAt"]);
 
         const laterDate = new Date(initialDate.getTime() + 1000);
         setClock(() => laterDate);
@@ -179,6 +198,7 @@ describe("Model", function () {
         const updatedRecord = (await model.findOneAsync(id))!;
 
         assert.isOk(updatedRecord);
+        assert.hasAllKeys(updatedRecord, ["_id", "createdAt", "updatedAt"]);
         assert.deepEqual(updatedRecord.createdAt, initialDate);
         assert.deepEqual(updatedRecord.updatedAt, laterDate);
       });
@@ -194,6 +214,7 @@ describe("Model", function () {
 
         assert.deepEqual(record.createdAt, initialDate);
         assert.deepEqual(record.updatedAt, initialDate);
+        assert.hasAllKeys(record, ["_id", "createdAt", "updatedAt"]);
 
         const laterDate = new Date(initialDate.getTime() + 1000);
         setClock(() => laterDate);
@@ -202,211 +223,88 @@ describe("Model", function () {
         const updatedRecord = (await model.findOneAsync(id))!;
 
         assert.isOk(updatedRecord);
+        assert.hasAllKeys(updatedRecord, ["_id", "createdAt", "updatedAt"]);
         assert.deepEqual(updatedRecord.createdAt, initialDate);
         assert.deepEqual(updatedRecord.updatedAt, laterDate);
       });
     });
   });
 
-  describe("relaxSchema", function () {
-    it("accepts any valid modifier operation", async function () {
-      const schema = z
-        .object({
-          string: nonEmptyString,
-          array: z.array(nonEmptyString),
-          object: z.object({
-            string: nonEmptyString,
-          }),
-          arrayOfObjects: z.array(
-            z.object({
-              string: nonEmptyString,
-            }),
-          ),
-          number: z.number(),
-        })
-        .or(
-          z.object({
-            unionedString: nonEmptyString,
-          }),
-        );
-      const relaxed = relaxSchema(schema);
-
-      // An example $set operation
-      let valid = await relaxed.safeParseAsync({
-        string: "foo",
-        array: ["foo"],
-        object: { string: "foo" },
-        arrayOfObjects: [{ string: "foo" }],
-      });
-      assert.isTrue(valid.success);
-
-      // A $set on the other half of the union
-      valid = await relaxed.safeParseAsync({
-        unionedString: "foo",
-      });
-      assert.isTrue(valid.success);
-
-      // An example $push operation
-      valid = await relaxed.safeParseAsync({
-        array: "foo",
-        arrayOfObjects: { string: "foo" },
-      });
-      assert.isTrue(valid.success);
-
-      // An example $addToSet operation
-      valid = await relaxed.safeParseAsync({
-        array: { $each: ["foo"] },
-        arrayOfObjects: { $each: [{ string: "foo" }] },
-      });
-      assert.isTrue(valid.success);
-
-      // An example $inc operation
-      valid = await relaxed.safeParseAsync({
-        number: 1,
-      });
-      assert.isTrue(valid.success);
+  // Schemas that aren't plain objects (like discriminated unions) get wrapped
+  // in intersections, whose allOf validators are only satisfiable thanks to
+  // the post-processing in imports/server/fixAllOfAdditionalProperties.ts
+  // (though these tests should hold even after that workaround is gone).
+  describe("intersection schemas", function () {
+    const schema = z.discriminatedUnion("name", [
+      z.object({ name: z.literal("foo"), foo: nonEmptyString }),
+      z.object({ name: z.literal("bar"), bar: z.number() }),
+    ]);
+    let model: Model<typeof schema>;
+    this.beforeAll(async function () {
+      model = await createTestModel(schema);
     });
 
-    it("accepts valid modifiers for arrays with defaults", async function () {
-      const schema = z.object({
-        array: z.array(nonEmptyString).default([]),
-      });
-      const relaxed = relaxSchema(schema);
-
-      // A $set operation (with and without a value)
-      let valid = await relaxed.safeParseAsync({
-        array: ["foo"],
-      });
-      assert.isTrue(valid.success);
-      valid = await relaxed.safeParseAsync({});
-      assert.isTrue(valid.success);
-
-      // A $push operation
-      valid = await relaxed.safeParseAsync({
-        array: "foo",
-      });
-      assert.isTrue(valid.success);
-
-      // A $addToSet operation
-      valid = await relaxed.safeParseAsync({
-        array: { $each: ["foo"] },
-      });
-      assert.isTrue(valid.success);
+    it("accepts documents matching each variant", async function () {
+      const fooId = await model.insertAsync({ name: "foo", foo: "x" });
+      assert.isOk(await model.findOneAsync(fooId));
+      const barId = await model.insertAsync({ name: "bar", bar: 3 });
+      assert.isOk(await model.findOneAsync(barId));
     });
 
-    it("does not enforce length limits for arrays", async function () {
-      const schema = z.object({
-        array: z.array(nonEmptyString).max(1),
-      });
-      const relaxed = relaxSchema(schema);
+    it("rejects properties not declared by any variant", async function () {
+      await assert.isRejected(
+        model.insertAsync({ name: "foo", foo: "x", extra: "y" } as any),
+        /Document failed validation/,
+      );
+    });
 
-      const valid = await relaxed.safeParseAsync({
-        array: { $each: ["foo", "bar"] },
-      });
-      assert.isTrue(valid.success);
+    it("rejects fields from the wrong variant", async function () {
+      await assert.isRejected(
+        model.insertAsync({ name: "foo", foo: "x", bar: 3 } as any),
+        /Document failed validation/,
+      );
     });
   });
 
-  describe("parseMongoOperationAsync", function () {
-    it("handles transforms anywhere in the schema", async function () {
-      const schema = z.object({
-        string: nonEmptyString.transform((s) => s.toUpperCase()),
-        array: z.array(nonEmptyString.transform((s) => s.toUpperCase())),
-        object: z.object({
-          string: nonEmptyString.transform((s) => s.toUpperCase()),
-        }),
-        arrayOfObjects: z.array(
-          z.object({
-            string: nonEmptyString.transform((s) => s.toUpperCase()),
-          }),
-        ),
-        record: z.record(
-          nonEmptyString,
-          nonEmptyString.transform((s) => s.toUpperCase()),
-        ),
-      });
-      const relaxed = relaxSchema(schema);
-
-      let parsed = await parseMongoOperationAsync(relaxed, {
-        string: "foo",
-        array: ["foo"],
-        object: { string: "foo" },
-        arrayOfObjects: [{ string: "foo" }],
-        record: { foo: "foo" },
-        "array.0": "foo",
-        "object.string": "foo",
-        "arrayOfObjects.0": { string: "foo" },
-        "arrayOfObjects.0.string": "foo",
-        "record.foo": "foo",
-      });
-      assert.deepEqual(parsed, {
-        string: "FOO",
-        array: ["FOO"],
-        object: { string: "FOO" },
-        arrayOfObjects: [{ string: "FOO" }],
-        record: { foo: "FOO" },
-        "array.0": "FOO",
-        "object.string": "FOO",
-        "arrayOfObjects.0": { string: "FOO" },
-        "arrayOfObjects.0.string": "FOO",
-        "record.foo": "FOO",
-      });
-
-      // Try other operation formats
-      parsed = await parseMongoOperationAsync(relaxed, {
-        array: { $each: ["foo"] },
-        arrayOfObjects: { $each: [{ string: "foo" }] },
-      });
-      assert.deepEqual(parsed, {
-        array: { $each: ["FOO"] },
-        arrayOfObjects: { $each: [{ string: "FOO" }] },
-      });
-
-      // $push like
-      parsed = await parseMongoOperationAsync(relaxed, {
-        array: "foo",
-        arrayOfObjects: { string: "foo" },
-      });
-      assert.deepEqual(parsed, {
-        array: "FOO",
-        arrayOfObjects: { string: "FOO" },
-      });
+  describe("indexes", function () {
+    const schema = z.object({
+      updatedAt: updatedTimestamp,
+    });
+    let model: Model<typeof schema>;
+    this.beforeAll(async function () {
+      model = await createTestModel(schema);
     });
 
-    it("handles multiple levels of dot-separation", async function () {
-      const schema = z.object({
-        nested: z.object({
-          moreNested: z.object({
-            string: nonEmptyString.transform((s) => s.toUpperCase()),
-          }),
-        }),
-      });
-      const relaxed = relaxSchema(schema);
+    it("carries a TTL through to the index the reconciler creates", async function () {
+      model.addIndex({ updatedAt: 1 }, { expireAfterSeconds: 60 });
+      const [spec] = model.indexes;
+      assert.isDefined(spec);
+      assert.equal(spec.name, "updatedAt_1");
+      assert.deepEqual(spec.options, [["expireAfterSeconds", 60]]);
 
-      const parsed = await parseMongoOperationAsync(relaxed, {
-        "nested.moreNested.string": "foo",
-      });
-      assert.deepEqual(parsed, {
-        "nested.moreNested.string": "FOO",
-      });
-    });
-  });
-
-  describe("parseMongoModifierAsync", function () {
-    it("populates default values on upsert", async function () {
-      const schema = z.object({
-        string: nonEmptyString.default("foo"),
-        array: z.array(nonEmptyString).default(["foo"]),
-      });
-      const relaxed = relaxSchema(schema);
-
-      const parsed = await parseMongoModifierAsync(relaxed, {});
-      assert.deepEqual(parsed, {
-        $setOnInsert: {
-          string: "foo",
-          array: ["foo"],
+      // Create it the way imports/server/indexes.ts does, then read it back
+      // the way the reconciler does: the two must agree, or the index would
+      // be dropped and recreated on every boot.
+      const collection = model.collection.rawCollection();
+      await collection.createIndexes([
+        {
+          key: Object.fromEntries(spec.index),
+          name: spec.name,
+          ...Object.fromEntries(spec.options),
         },
-      });
+      ]);
+      const existing = (await collection.listIndexes().toArray()).find(
+        (idx) => idx.name === spec.name,
+      );
+      assert.isDefined(existing);
+      const { v: _v, key, name: _name, ...options } = existing;
+      assert.equal(
+        JSON.stringify([
+          normalizeIndexSpecification(key),
+          normalizeIndexOptions(options),
+        ]),
+        spec.stringified,
+      );
     });
   });
 
@@ -444,25 +342,17 @@ describe("Model", function () {
     });
 
     describe("updateAsync", function () {
-      it("does not accept full document updates", function () {
+      it("accepts full document updates", function () {
         const modifierDoc = {
           string: "foo",
         };
-        const isNotWholeDocModifier =
-          modifierIsNotWholeDoc<typeof schema>(modifierDoc);
-        assert.isFalse(isNotWholeDocModifier);
 
         // We expected that this would require an @ts-expect-error, but for some reason it does not
         const modifier: Parameters<typeof model.updateAsync>[1] = modifierDoc;
         assert.isOk(modifier);
       });
 
-      it("does accept mongo modifiers", function () {
-        const isNotWholeDocModifier = modifierIsNotWholeDoc<typeof schema>({
-          $set: { string: "foo" },
-        });
-        assert.isTrue(isNotWholeDocModifier);
-
+      it("accepts mongo modifiers", function () {
         const modifier: Parameters<typeof model.updateAsync>[1] = {
           $set: { string: "foo" },
         };

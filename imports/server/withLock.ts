@@ -7,17 +7,32 @@ import Locks from "./models/Locks";
 // 10 seconds
 export const PREEMPT_TIMEOUT = 10000;
 
-async function tryAcquire(name: string) {
-  return ignoringDuplicateKeyErrors(async () => {
-    // Because the Mongo.Collection doesn't know about SimpleSchema
-    // autovalues, it doesn't know which fields are actually required. Cast to
-    // any since this is known safe
-    return Locks.insertAsync(<any>{ name });
+function tryAcquire(name: string) {
+  return ignoringDuplicateKeyErrors(() => {
+    return Locks.insertAsync({ name });
   });
 }
 
 async function release(lock: string) {
   await Locks.removeAsync(lock);
+}
+
+// Counts a critical section's writes, renewing its lock after every n of
+// them. Returns the counter to call after each write.
+export function renewEvery(renew: () => Promise<void>, n: number) {
+  let writes = 0;
+  return async () => {
+    writes += 1;
+    if (writes % n === 0) await renew();
+  };
+}
+
+// What renew() throws once another holder has taken the lock.
+export class LockPreemptedError extends Error {
+  constructor(id: string) {
+    super(`Lock was preempted: id=${id}`);
+    this.name = "LockPreemptedError";
+  }
 }
 
 async function renew(id: string) {
@@ -26,7 +41,7 @@ async function renew(id: string) {
   });
   if (updated === 0) {
     // we've already been preempted
-    throw new Error(`Lock was preempted: id=${id}`);
+    throw new LockPreemptedError(id);
   }
 }
 
@@ -95,11 +110,14 @@ export default async function withLock<T>(
           }
 
           // Otherwise wait until expiration and then check again
-          timeoutHandle = Meteor.setTimeout(waitForDeadline, timeout);
+          timeoutHandle = Meteor.setTimeout(checkDeadline, timeout);
         };
-        waitForDeadline().catch((error) => {
-          Logger.error("withLock waitForDeadline() threw", { name, error });
-        });
+        const checkDeadline = () => {
+          waitForDeadline().catch((error) => {
+            Logger.error("withLock waitForDeadline() threw", { name, error });
+          });
+        };
+        checkDeadline();
       });
 
       // If we time out, then preempt
@@ -120,4 +138,26 @@ export default async function withLock<T>(
       }
     }
   }
+}
+
+// withLock only learns that the lock is still wanted when renew() is called,
+// and a single slow call (a Drive request with gaxios's retries, say) can
+// outlast the preemption timeout, which would let another server take the
+// lock. This renews on a timer for the whole critical section, as the Discord
+// daemon does. A failed renewal aborts the signal, which the critical section
+// checks between steps.
+export function withRenewedLock<T>(
+  name: string,
+  critSection: (preempted: AbortSignal) => Promise<T>,
+) {
+  return withLock(name, async (renew) => {
+    using cleanup = new DisposableStack();
+    const preempted = new AbortController();
+    cleanup.use(
+      setInterval(() => {
+        renew().catch((error: unknown) => preempted.abort(error));
+      }, PREEMPT_TIMEOUT / 2),
+    );
+    return await critSection(preempted.signal);
+  });
 }

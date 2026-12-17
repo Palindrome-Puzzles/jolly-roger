@@ -2,87 +2,142 @@
 // previous server instances that would normally have taken care of cleanup
 // themselves, but terminated ungracefully.
 
-import os from "os";
+import os from "node:os";
 import { Meteor } from "meteor/meteor";
 import { Random } from "meteor/random";
 import Logger from "../Logger";
+import { gracePeriod, refreshIntervalBase } from "../lib/garbageCollection";
 import Servers from "../lib/models/Servers";
-
-const serverId = Random.id();
+import ignoringDuplicateKeyErrors from "./ignoringDuplicateKeyErrors";
+import onExit from "./onExit";
+import serverId from "./serverId";
 
 // Global registry of callbacks to run when we determine that a backend is dead.
-const globalGCHooks: ((deadServers: string[]) => void | Promise<void>)[] = [];
+const globalGCHooks: ((deadServers: string) => void | Promise<void>)[] = [];
 
 function registerPeriodicCleanupHook(
-  f: (deadServers: string[]) => void | Promise<void>,
+  f: (deadServer: string) => void | Promise<void>,
 ): void {
   globalGCHooks.push(f);
 }
 
-let firstUpsert = true;
 async function cleanup() {
-  const result = await Servers.upsertAsync(
-    { _id: serverId },
+  const updated = await Servers.updateAsync(
+    {
+      _id: serverId,
+      cleanupInProgressBy: { $exists: false },
+    },
     {
       $set: {
-        pid: process.pid,
-        hostname: os.hostname(),
+        updatedAt: new Date(),
       },
     },
   );
-  if (!firstUpsert && result.insertedId) {
-    Logger.warn("Server record unexpectedly deleted", {
-      serverId,
-      pid: process.pid,
-      hostname: os.hostname(),
-      error: new Error("Server record unexpectedly deleted"),
-    });
-  }
-  firstUpsert = false;
-
-  // Servers disappearing should be a fairly rare occurrence, so it's
-  // OK for the timeouts here to be generous. Servers get 120 seconds
-  // to update before their records are GC'd. Should be long enough to
-  // account for transients
-  const timeout = new Date(Date.now() - 120 * 1000);
-  const deadServers = await Servers.find({
-    updatedAt: { $lt: timeout },
-  }).mapAsync((server) => server._id);
-  if (deadServers.length === 0) {
+  if (updated === 0) {
+    // Someone else is cleaning us up. The observer below should notice this and
+    // exit, but we should go ahead and short-circuit to avoid doing any more
+    // work
     return;
   }
 
-  Logger.info("Cleaning up dead servers", {
-    deadServers: deadServers.join(","),
-  });
+  const timeout = new Date(Date.now() - gracePeriod);
+  const deadServers = await Servers.find({
+    updatedAt: { $lt: timeout },
+  }).mapAsync((server) => server._id);
 
-  // Run all hooks.
-  for (const f of globalGCHooks) {
-    await f(deadServers);
+  for (const deadServer of deadServers) {
+    await cleanupDeadServer(deadServer);
   }
-
-  // Delete the record of the server, now that we've cleaned up after it.
-  await Servers.removeAsync({ _id: { $in: deadServers } });
 }
 
 export async function cleanupDeadServer(id: string) {
+  // First mark that we're cleaning up the server so that if it wakes back up it
+  // knows to abort
+  const updated = await Servers.updateAsync(
+    {
+      _id: id,
+      $or: [
+        { cleanupInProgressAt: { $exists: false } },
+        { cleanupInProgressAt: { $lt: new Date(Date.now() - gracePeriod) } },
+      ],
+    },
+    {
+      $set: { cleanupInProgressBy: serverId, cleanupInProgressAt: new Date() },
+    },
+  );
+  if (updated === 0) {
+    // Someone else is already cleaning this up
+    return;
+  }
+
+  Logger.info("Cleaning up dead server", { deadServer: id });
   for (const f of globalGCHooks) {
-    await f([id]);
+    await f(id);
   }
   await Servers.removeAsync(id);
 }
 
 function periodic() {
-  Meteor.setTimeout(periodic, 15000 + 15000 * Random.fraction());
-  void cleanup();
+  Meteor.setTimeout(
+    periodic,
+    refreshIntervalBase + refreshIntervalBase * Random.fraction(),
+  );
+  cleanup().catch((error) => {
+    Logger.error("Error performing garbage-collection cleanup()", { error });
+  });
 }
 
-// Defer the first run to give other startup hooks a chance to run
-Meteor.startup(() =>
-  Meteor.defer(() => {
-    Logger.info("New server starting", { serverId });
-    periodic();
-  }),
-);
+function aborted() {
+  Logger.error("Server record unexpectedly marked for deletion", {
+    serverId,
+    pid: process.pid,
+    hostname: os.hostname(),
+  });
+  process.exit(1);
+}
 
-export { serverId, registerPeriodicCleanupHook };
+Meteor.startup(() => {
+  // Defer the first run so that other startup hooks run first, but don't catch
+  // this async function's errors, because if it fails we want the failure to
+  // bubble up and abort the process (as an unhandled rejection)
+  // oxlint-disable-next-line typescript/no-misused-promises -- intentionally fire-and-forget
+  setImmediate(async () => {
+    Logger.info("New server starting", {
+      serverId,
+      pid: process.pid,
+      hostname: os.hostname(),
+    });
+
+    if (!Meteor.isAppTest) {
+      const handle = await Servers.find(serverId).observeChangesAsync({
+        changed(_, fields) {
+          if (fields.cleanupInProgressBy) {
+            aborted();
+          }
+        },
+        removed() {
+          aborted();
+        },
+      });
+
+      onExit(() => handle.stop());
+    }
+
+    // Ignore duplicate key errors because they could be caused by retries (we
+    // don't expect any actual collisions on server ID)
+    await ignoringDuplicateKeyErrors(async () => {
+      const now = new Date();
+      await Servers.insertAsync({
+        _id: serverId,
+        pid: process.pid,
+        hostname: os.hostname(),
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    periodic();
+  });
+});
+
+export { registerPeriodicCleanupHook };

@@ -11,9 +11,14 @@ import type { people_v1 } from "@googleapis/people";
 import { people } from "@googleapis/people";
 import type { script_v1 } from "@googleapis/script";
 import { script } from "@googleapis/script";
-import type { RetryConfig } from "gaxios";
+import type { sheets_v4 } from "@googleapis/sheets";
+import { sheets } from "@googleapis/sheets";
 import type { SettingType } from "../lib/models/Settings";
 import Settings from "../lib/models/Settings";
+
+const retryConfig = {
+  httpMethodsToRetry: ["GET", "PUT", "HEAD", "OPTIONS", "DELETE", "POST"],
+};
 
 class GoogleClientRefresher {
   public drive?: drive_v3.Drive;
@@ -23,6 +28,8 @@ class GoogleClientRefresher {
   public script?: script_v1.Script;
 
   public people?: people_v1.People;
+
+  public sheets?: sheets_v4.Sheets;
 
   private oauthClient?: InstanceType<typeof auth.OAuth2>;
 
@@ -34,18 +41,11 @@ class GoogleClientRefresher {
 
   private oauthCredentialCursor: Mongo.Cursor<SettingType>;
 
-  private retryConfig: RetryConfig;
-
   constructor() {
     this.drive = undefined;
     this.oauthClient = undefined;
     this.oauthConfig = undefined;
     this.oauthRefreshToken = undefined;
-
-    this.retryConfig = {
-      // Retry POST failures as well, since most APIs use POST requests under the covers.
-      httpMethodsToRetry: ["GET", "PUT", "HEAD", "OPTIONS", "DELETE", "POST"],
-    };
 
     this.oauthConfigCursor = ServiceConfiguration.configurations.find({
       service: "google",
@@ -112,22 +112,27 @@ class GoogleClientRefresher {
     this.drive = drive({
       version: "v3",
       auth: this.oauthClient,
-      retryConfig: this.retryConfig,
+      retryConfig,
     });
     this.driveactivity = driveactivity({
       version: "v2",
       auth: this.oauthClient,
-      retryConfig: this.retryConfig,
+      retryConfig,
     });
     this.script = script({
       version: "v1",
       auth: this.oauthClient,
-      retryConfig: this.retryConfig,
+      retryConfig,
     });
     this.people = people({
       version: "v1",
       auth: this.oauthClient,
-      retryConfig: this.retryConfig,
+      retryConfig,
+    });
+    this.sheets = sheets({
+      version: "v4",
+      auth: this.oauthClient,
+      retryConfig,
     });
   }
 }

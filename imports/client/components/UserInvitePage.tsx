@@ -1,5 +1,5 @@
 import { Meteor } from "meteor/meteor";
-import { useSubscribe, useTracker } from "meteor/react-meteor-data";
+import { useTracker } from "meteor/react-meteor-data";
 import type React from "react";
 import { useCallback, useId, useMemo, useState } from "react";
 import Alert from "react-bootstrap/Alert";
@@ -10,14 +10,15 @@ import FormControl from "react-bootstrap/FormControl";
 import FormGroup from "react-bootstrap/FormGroup";
 import FormLabel from "react-bootstrap/FormLabel";
 import Row from "react-bootstrap/Row";
-import { useNavigate, useParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { useNavigate, useParams } from "react-router";
 import styled from "styled-components";
 import Hunts from "../../lib/models/Hunts";
-import MeteorUsers from "../../lib/models/MeteorUsers";
-import { userMayBulkAddToHunt } from "../../lib/permission_stubs";
+import { userMayAddUsersToHunt } from "../../lib/permission_stubs";
 import addHuntUser from "../../methods/addHuntUser";
 import bulkAddHuntUsers from "../../methods/bulkAddHuntUsers";
 import { useBreadcrumb } from "../hooks/breadcrumb";
+import usePendingInvitees from "../hooks/usePendingInvitees";
 import InvitedUserList from "./InvitedUserList";
 
 const BulkError = styled.p`
@@ -25,19 +26,26 @@ const BulkError = styled.p`
 `;
 
 const UserInvitePage = () => {
+  const { t } = useTranslation();
+
   const huntId = useParams<"huntId">().huntId!;
   const navigate = useNavigate();
-  useBreadcrumb({ title: "Invite", path: `/hunts/${huntId}/hunters/invite` });
-  const [submitting, setSubmitting] = useState<boolean>(false);
+  useBreadcrumb({
+    title: t("invite.breadcrumbTitle", "Invite"),
+    path: `/hunts/${huntId}/hunters/invite`,
+  });
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<Meteor.Error | undefined>(undefined);
-  const [email, setEmail] = useState<string>("");
-  const [bulkEmails, setBulkEmails] = useState<string>("");
+  const [email, setEmail] = useState("");
+  const [bulkEmails, setBulkEmails] = useState("");
   const [bulkError, setBulkError] = useState<Meteor.Error | undefined>(
     undefined,
   );
 
-  const canBulkInvite = useTracker(() => {
-    return userMayBulkAddToHunt(Meteor.user(), Hunts.findOne(huntId));
+  // Single and bulk invites follow the same policy, so one check gates both
+  // forms (the page is reachable by URL even when the Invite button is hidden)
+  const canInvite = useTracker(() => {
+    return userMayAddUsersToHunt(Meteor.user(), Hunts.findOne(huntId));
   }, [huntId]);
 
   const onEmailChanged: NonNullable<FormControlProps["onChange"]> = useCallback(
@@ -53,7 +61,7 @@ const UserInvitePage = () => {
     }, []);
 
   const onSubmit = useCallback(
-    (e: React.FormEvent<HTMLFormElement>) => {
+    (e: React.SubmitEvent<HTMLFormElement>) => {
       e.preventDefault();
       setSubmitting(true);
       addHuntUser.call({ huntId, email }, (inviteError?) => {
@@ -61,7 +69,7 @@ const UserInvitePage = () => {
         if (inviteError) {
           setError(inviteError);
         } else {
-          navigate(`/hunts/${huntId}`);
+          void navigate(`/hunts/${huntId}`);
         }
       });
     },
@@ -69,7 +77,7 @@ const UserInvitePage = () => {
   );
 
   const onBulkSubmit = useCallback(
-    (e: React.FormEvent<HTMLFormElement>) => {
+    (e: React.SubmitEvent<HTMLFormElement>) => {
       e.preventDefault();
       setSubmitting(true);
       setBulkError(undefined);
@@ -91,10 +99,33 @@ const UserInvitePage = () => {
 
   const idPrefix = useId();
 
-  const bulkInvite = useMemo(() => {
-    return canBulkInvite ? (
+  // Only admins see pending invitations; everyone else just sees no list.
+  const {
+    canView: canSeeInvitees,
+    loading: inviteesLoading,
+    invitees,
+  } = usePendingInvitees({ huntId });
+
+  const pendingInvitations = useMemo(() => {
+    if (!canSeeInvitees || inviteesLoading) {
+      return undefined;
+    }
+    return (
       <div>
-        <h2>Bulk invite</h2>
+        <h2>{t("invite.pendingInvitations", "Pending invitations")}</h2>
+        {invitees.length > 0 ? (
+          <InvitedUserList users={invitees} />
+        ) : (
+          <p>{t("invite.noPendingInvitations", "No pending invitations.")}</p>
+        )}
+      </div>
+    );
+  }, [canSeeInvitees, inviteesLoading, invitees, t]);
+
+  const bulkInvite = useMemo(() => {
+    return canInvite ? (
+      <div>
+        <h2>{t("invite.bulkInvite", "Bulk invite")}</h2>
 
         {bulkError ? (
           <Alert variant="danger">
@@ -104,7 +135,9 @@ const UserInvitePage = () => {
 
         <form onSubmit={onBulkSubmit} className="form-horizontal">
           <FormGroup className="mb-3" controlId={`${idPrefix}-invite-bulk`}>
-            <FormLabel>Email addresses (one per line)</FormLabel>
+            <FormLabel>
+              {t("invite.bulkInstruction", "Email addresses (one per line)")}
+            </FormLabel>
             <FormControl
               as="textarea"
               rows={10}
@@ -115,7 +148,7 @@ const UserInvitePage = () => {
 
           <FormGroup className="mb-3">
             <Button type="submit" variant="primary" disabled={submitting}>
-              Send bulk invites
+              {t("invite.sendBulkInvites", "Send bulk invites")}
             </Button>
           </FormGroup>
         </form>
@@ -123,94 +156,84 @@ const UserInvitePage = () => {
     ) : undefined;
   }, [
     idPrefix,
-    canBulkInvite,
+    canInvite,
     submitting,
     bulkEmails,
     bulkError,
     onBulkSubmit,
     onBulkEmailsChanged,
+    t,
   ]);
 
-  const invitesLoading = useSubscribe("invitedUsers");
-
-  const loading = invitesLoading();
-
-  const invites = useTracker(() => {
-    const invitees = loading
-      ? []
-      : MeteorUsers.find(
-          {
-            $and: [
-              {
-                "services.password.enroll": { $exists: true },
-                hunts: huntId,
-              },
-            ],
-          },
-          { sort: { createdAt: 1 } },
-        ).fetch();
-
-    if (invitees.length === 0) {
-      return null;
-    }
-
-    return (
-      <Row>
-        <h2>Invited users</h2>
-        <InvitedUserList users={invitees} />
-      </Row>
-    );
-  }, [huntId, loading]);
-
   return (
-    (loading && <div>Loading...</div>) || (
-      <div>
-        <h1>Send an invite</h1>
+    <div>
+      <h1>{t("invite.title", "Send an invite")}</h1>
 
-        <p>
-          Invite someone to join this hunt. They&apos;ll get an email with
-          instructions (even if they already have a Jolly Roger account)
-        </p>
+      <p>
+        {t(
+          "invite.instruction",
+          `Invite someone to join this hunt. They'll get an email with
+          instructions (even if they already have a Jolly Roger account)`,
+        )}
+      </p>
 
-        <Row>
-          <Col md={8}>
-            {error ? (
-              <Alert variant="danger">
-                <p>{error.reason}</p>
-              </Alert>
-            ) : undefined}
+      <Row>
+        <Col md={8}>
+          {canInvite ? (
+            <>
+              {error ? (
+                <Alert variant="danger">
+                  <p>{error.reason}</p>
+                </Alert>
+              ) : undefined}
 
-            <form onSubmit={onSubmit} className="form-horizontal">
-              <FormGroup as={Row} className="mb-3">
-                <FormLabel column md={3}>
-                  E-mail address
-                </FormLabel>
-                <Col md={9}>
-                  <FormControl
-                    id={`${idPrefix}-email`}
-                    type="email"
-                    value={email}
-                    onChange={onEmailChanged}
-                    disabled={submitting}
-                  />
-                </Col>
-              </FormGroup>
+              <form onSubmit={onSubmit} className="form-horizontal">
+                <FormGroup
+                  as={Row}
+                  className="mb-3"
+                  controlId={`${idPrefix}-email`}
+                >
+                  <FormLabel column md={3}>
+                    {t("common.email", "Email address")}
+                  </FormLabel>
+                  <Col md={9}>
+                    <FormControl
+                      type="email"
+                      value={email}
+                      onChange={onEmailChanged}
+                      disabled={submitting}
+                    />
+                  </Col>
+                </FormGroup>
 
-              <FormGroup className="mb-3">
-                <Col md={{ offset: 3, span: 9 }}>
-                  <Button type="submit" variant="primary" disabled={submitting}>
-                    Send invite
-                  </Button>
-                </Col>
-              </FormGroup>
-            </form>
+                <FormGroup className="mb-3">
+                  <Col md={{ offset: 3, span: 9 }}>
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      disabled={submitting}
+                    >
+                      {t("invite.sendInvite", "Send invite")}
+                    </Button>
+                  </Col>
+                </FormGroup>
+              </form>
 
-            {bulkInvite}
-          </Col>
-        </Row>
-        {invites}
-      </div>
-    )
+              {bulkInvite}
+            </>
+          ) : (
+            <Alert variant="warning">
+              {t(
+                "invite.notAllowed",
+                "Only admins can invite people to this hunt, unless the hunt has open invites enabled.",
+              )}
+            </Alert>
+          )}
+
+          {pendingInvitations}
+        </Col>
+      </Row>
+    </div>
   );
 };
 

@@ -4,22 +4,24 @@ import OverlayTrigger, {
   type OverlayTriggerProps,
 } from "react-bootstrap/OverlayTrigger";
 import Tooltip from "react-bootstrap/Tooltip";
+import { useTranslation } from "react-i18next";
 
 interface CopyToClipboardProps extends ButtonProps {
-  tooltipText?: string;
   tooltipPlacement?: OverlayTriggerProps["placement"];
+  tooltipText?: string; // shown instead of the generic "Copy to clipboard"
   text: string | (() => string); // the text to copy, or a function that will generate it lazily
 }
 
 const CopyToClipboardButton = (props: CopyToClipboardProps) => {
-  const { tooltipPlacement, text, tooltipText, children, ...rest } = props;
-  const [copied, setCopied] = useState<boolean>(false);
+  const { tooltipPlacement, tooltipText, text, children, ...rest } = props;
+  const [copied, setCopied] = useState(false);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
+  const { t } = useTranslation();
   const onClick = useCallback(() => {
     const flatText: string = typeof text === "function" ? text() : text;
-    navigator.clipboard.writeText(flatText).then(
+    void navigator.clipboard.writeText(flatText).then(
       () => {
         if (timeoutRef.current !== undefined) {
           clearTimeout(timeoutRef.current);
@@ -31,7 +33,7 @@ const CopyToClipboardButton = (props: CopyToClipboardProps) => {
         }, 3000);
       },
       (error) => {
-        // biome-ignore lint/suspicious/noConsole: migration from eslint
+        // oxlint-disable-next-line no-console
         console.error("could not copy to clipboard:", error.message);
       },
     );
@@ -40,7 +42,9 @@ const CopyToClipboardButton = (props: CopyToClipboardProps) => {
 
   const copyTooltip = (
     <Tooltip id={tooltipId}>
-      {copied ? "Copied!" : (tooltipText ?? "Copy to clipboard")}
+      {copied
+        ? t("common.copied", "Copied!")
+        : (tooltipText ?? t("common.copyToClipboard", "Copy to clipboard"))}
     </Tooltip>
   );
 

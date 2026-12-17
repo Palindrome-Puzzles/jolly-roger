@@ -1,4 +1,3 @@
-import { check } from "meteor/check";
 import type { Subscription } from "meteor/meteor";
 import { Meteor } from "meteor/meteor";
 import type { PublishedBucket } from "../../lib/config/activityTracking";
@@ -6,12 +5,15 @@ import {
   ACTIVITY_COLLECTION,
   ACTIVITY_GRANULARITY,
   ACTIVITY_SEGMENTS,
+  HUNT_ACTIVITY_STATS_COLLECTION,
 } from "../../lib/config/activityTracking";
+import isReaction from "../../lib/isReaction";
+import CallActivities from "../../lib/models/CallActivities";
 import ChatMessages from "../../lib/models/ChatMessages";
 import DocumentActivities from "../../lib/models/DocumentActivities";
+import MeteorUsers from "../../lib/models/MeteorUsers";
 import puzzleActivityForHunt from "../../lib/publications/puzzleActivityForHunt";
 import roundedTime from "../../lib/roundedTime";
-import CallActivities from "../models/CallActivities";
 import definePublication from "./definePublication";
 
 class ActivityBucket {
@@ -33,7 +35,11 @@ class HuntActivityAggregator {
 
   initializing: boolean;
 
+  closed = false;
+
   activitiesByPuzzle: Map<string, ActivityBuckets> = new Map();
+
+  maxTotalUsers = 0;
 
   documentActivityHandle?: Meteor.LiveQueryHandle;
 
@@ -59,13 +65,17 @@ class HuntActivityAggregator {
     const cutoff = new Date(
       Date.now() - ACTIVITY_GRANULARITY * ACTIVITY_SEGMENTS,
     );
-    // All of these are sufficiently immutable that we don't need to observe
-    // changes or removes
+    // We only need to observe adds: doc and chat records are immutable, and a
+    // call record can only ever flip into the speaking: true filter (never out
+    // of it), which also arrives as an add.
     this.initializing = true;
-    this.documentActivityPromise = DocumentActivities.find({
-      hunt: this.hunt,
-      ts: { $gte: cutoff },
-    }).observeChangesAsync({
+    this.documentActivityPromise = DocumentActivities.find(
+      {
+        hunt: this.hunt,
+        ts: { $gte: cutoff },
+      },
+      { projection: { puzzle: 1, ts: 1, user: 1 } },
+    ).observeChangesAsync({
       added: (_, fields) => {
         const { puzzle, ts } = fields;
         if (!puzzle || !ts) return;
@@ -81,10 +91,14 @@ class HuntActivityAggregator {
         }
       },
     });
-    this.callActivityPromise = CallActivities.find({
-      hunt: this.hunt,
-      ts: { $gte: cutoff },
-    }).observeChangesAsync({
+    this.callActivityPromise = CallActivities.find(
+      {
+        hunt: this.hunt,
+        ts: { $gte: cutoff },
+        speaking: true,
+      },
+      { projection: { call: 1, ts: 1, user: 1 } },
+    ).observeChangesAsync({
       added: (_, fields) => {
         const { call: puzzle, ts, user } = fields;
         if (!puzzle || !ts || !user) return;
@@ -99,13 +113,27 @@ class HuntActivityAggregator {
         }
       },
     });
-    this.chatMessagePromise = ChatMessages.find({
-      hunt: this.hunt,
-      createdAt: { $gte: cutoff },
-    }).observeChangesAsync({
+    this.chatMessagePromise = ChatMessages.find(
+      {
+        hunt: this.hunt,
+        createdAt: { $gte: cutoff },
+      },
+      // content and parentId tell reactions apart
+      {
+        projection: {
+          puzzle: 1,
+          createdAt: 1,
+          sender: 1,
+          content: 1,
+          parentId: 1,
+        },
+      },
+    ).observeChangesAsync({
       added: (_, fields) => {
-        const { puzzle, createdAt, sender } = fields;
-        if (!puzzle || !createdAt || !sender) return;
+        const { puzzle, createdAt, sender, content, parentId } = fields;
+        if (!puzzle || !createdAt || !sender || !content) return;
+        // A reaction is an emoji on someone else's message, not chatter
+        if (isReaction({ content, parentId })) return;
 
         const ts = roundedTime(ACTIVITY_GRANULARITY, createdAt);
 
@@ -132,6 +160,7 @@ class HuntActivityAggregator {
       this.chatMessagePromise,
     ]);
     this.initializing = false;
+    this.updateMaxTotalUsers();
   }
 
   bucketId(puzzle: string, ts: Date) {
@@ -167,9 +196,27 @@ class HuntActivityAggregator {
     } else {
       this.changed(publishedBucket._id, publishedBucket);
     }
+    this.updateMaxTotalUsers();
+  }
+
+  updateMaxTotalUsers() {
+    let maxTotalUsers = 0;
+    this.activitiesByPuzzle.forEach((buckets) => {
+      buckets.forEach((bucket) => {
+        maxTotalUsers = Math.max(maxTotalUsers, bucket.allUsers.size);
+      });
+    });
+    if (maxTotalUsers === this.maxTotalUsers) return;
+    this.maxTotalUsers = maxTotalUsers;
+    this.subscriptions.forEach((sub) =>
+      sub.changed(HUNT_ACTIVITY_STATS_COLLECTION, this.hunt, {
+        maxTotalUsers,
+      }),
+    );
   }
 
   close() {
+    this.closed = true;
     this.documentActivityHandle?.stop();
     this.callActivityHandle?.stop();
     this.chatMessageHandle?.stop();
@@ -234,6 +281,7 @@ class HuntActivityAggregator {
     buckets.delete(time.getTime());
     this.removed(this.bucketId(puzzle, time));
     this.timeouts.delete(this.bucketId(puzzle, time));
+    this.updateMaxTotalUsers();
   }
 
   static async get(hunt: string) {
@@ -255,6 +303,9 @@ class HuntActivityAggregator {
         sub.added(ACTIVITY_COLLECTION, publishedBucket._id, publishedBucket);
       });
     });
+    sub.added(HUNT_ACTIVITY_STATS_COLLECTION, this.hunt, {
+      maxTotalUsers: this.maxTotalUsers,
+    });
     sub.ready();
 
     sub.onStop(() => {
@@ -268,13 +319,21 @@ class HuntActivityAggregator {
 }
 
 definePublication(puzzleActivityForHunt, {
-  validate(arg) {
-    check(arg, { huntId: String });
-    return arg;
-  },
-
   async run({ huntId }) {
-    const aggregator = await HuntActivityAggregator.get(huntId);
+    if (!this.userId) {
+      return [];
+    }
+
+    const user = await MeteorUsers.findOneAsync(this.userId);
+    if (!user?.hunts?.includes(huntId)) {
+      return [];
+    }
+
+    let aggregator = await HuntActivityAggregator.get(huntId);
+    // Its last subscriber may close it while we wait for it to be ready
+    while (aggregator.closed) {
+      aggregator = await HuntActivityAggregator.get(huntId);
+    }
     aggregator.addSubscription(this);
     return undefined;
   },

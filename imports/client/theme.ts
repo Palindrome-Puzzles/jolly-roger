@@ -8,6 +8,7 @@ export interface Theme {
   colors: {
     background: string;
     text: string;
+    textSecondary: string;
     border: string;
     primary: string;
     secondary: string;
@@ -16,37 +17,20 @@ export interface Theme {
     deafenedIconBorder: string;
     mutedIconText: string;
     localMutedIconText: string;
-    remoteMuteButtonHoverBackground: string;
-    remoteMuteButtonHoverText: string;
     chatterSectionBackground: string;
-    firehosePreWrapBackground: string;
-    firehosePreWrapText: string;
     codeBlockBackground: string;
     codeBlockText: string;
     mentionSpanBackground: string;
     mentionSpanText: string;
+    selfMentionSpanBackground: string;
+    selfMentionSpanText: string;
     selectedMentionSpanShadow: string;
-    selectedMentionSpanBackground: string;
-    selectedMentionSpanText: string;
+    puzzleSpanText: string;
+    selectedPuzzleSpanShadow: string;
     autocompleteBackground: string;
     autocompleteShadow: string;
     matchCandidateSelectedBackground: string;
     documentMessageBackground: string;
-    guessColorCorrectBackground: string;
-    guessColorCorrectIcon: string;
-    guessColorIntermediateBackground: string;
-    guessColorIntermediateIcon: string;
-    guessColorIncorrectBackground: string;
-    guessColorIncorrectIcon: string;
-    guessColorRejectedBackground: string;
-    guessColorRejectedIcon: string;
-    guessColorPendingBackground: string;
-    guessColorPendingIcon: string;
-    guessColorCorrectHoverBackground: string;
-    guessColorIntermediateHoverBackground: string;
-    guessColorIncorrectHoverBackground: string;
-    guessColorRejectedHoverBackground: string;
-    guessColorPendingHoverBackground: string;
     avatarInitialText: string;
     avatarInitialBackground: string;
     avatarSelfBorder: string;
@@ -56,17 +40,59 @@ export interface Theme {
     announcementToastBackground: string;
     announcementToastText: string;
     announcementToastBorder: string;
-    replyChatMessageBackground: string;
     hoverChatMessageBackground: string;
     systemChatMessageBackground: string;
     pinnedChatMessageBackground: string;
+    // Pinned messages (pinnedChatMessageBackground is the highlight on
+    // messages that ding the viewer)
+    pinnedMessageBackground: string;
+    pulseChatMessageBackground: string;
+    replyChatMessageBackground: string;
+    replyingToBackground: string;
     replyButtonText: string;
     hoverReplyButtonText: string;
-    replyingToBackground: string;
+    chatActionHoverBackground: string;
+    ownReactionBackground: string;
+    ownReactionBorder: string;
+    chatBadgeText: string;
+    missedMessagesBadgeBackground: string;
     fancyEditorBackground: string;
-    puzzleMetadataBackground: string;
     navBarBottomBorder: string;
+    navBarBackground: string;
+    setupPageHeaderBackground: string;
+    setupPageCircuitBreakerHeaderBackground: string;
     jumbotronBackground: string;
+    bookmarkedIcon: string;
+    priorityHighIcon: string;
+    // The stripes across a locked puzzle's row and board card
+    lockedPuzzleStripe: string;
+    notesHeaderShadow: string;
+    // Someone on a puzzle: online, idle (only hidden tabs for a while) or away,
+    // as the chat pane's dots and the avatar stacks' rings show it
+    presence: {
+      online: string;
+      idle: string;
+      away: string;
+    };
+    // The puzzle history page: the kinds of interaction someone had with a
+    // puzzle, and the solved icon
+    historyActiveInteraction: string;
+    historySolvedIcon: string;
+    // Whiteboard comment pins, cursors and puzzle cards
+    resolvedCommentMarkBackground: string;
+    whiteboardCursorOutline: string;
+    metaBadgeBackground: string;
+    metaBadgeText: string;
+    // A stuck puzzle's card edge at mid zoom, the tick on a finished round,
+    // and the edge of a collapsed round with an unsolved puzzle in it
+    whiteboardStuckEdge: string;
+    whiteboardFinishedTick: string;
+    whiteboardUnsolvedInside: string;
+    // What a preview of an earlier version has differently from the board
+    whiteboardPreviewChanged: string;
+    // The board behind everything on it, on screen and in a downloaded
+    // picture
+    whiteboardBackground: string;
     guess: {
       correct: {
         background: string;
@@ -99,7 +125,15 @@ export interface Theme {
       unsolved: string;
       solved: string;
     };
-    contributionsGraph: string[];
+    // Cards on the whiteboard's mini map, stronger than the card backgrounds
+    // so they show at that size
+    miniMapSolvedness: {
+      noAnswers: string;
+      unsolved: string;
+      solved: string;
+    };
+    // Five steps from "no activity" to "most activity"
+    contributionsGraph: readonly [string, string, string, string, string];
   };
   reactSelectTheme: ThemeConfig;
 }
@@ -109,49 +143,29 @@ export const lightTheme: Theme = {
   colors: {
     background: "var(--bs-body-bg)",
     text: "var(--bs-body-color)",
+    textSecondary: "#6c757d",
+    border: "var(--bs-border-color)",
     primary: "var(--bs-primary)",
     secondary: "var(--bs-secondary)",
-    muted: "#6c757d",
-    danger: "var(--bs-danger)",
-    warning: "var(--bs-warning)",
-    info: "var(--bs-info)",
-    success: "var(--bs-success)",
     callStateIcon: "#dc3545",
     mutedIconBorder: "#0d6efd",
     deafenedIconBorder: "#0d6efd",
-    mutedIconText: "black",
-    deafenedIconText: "black",
-    remoteMuteButtonHoverBackground: "rgb(30 30 30 / 50%)",
-    remoteMuteButtonHoverText: "#ccc",
+    mutedIconText: "red",
+    localMutedIconText: "black",
     chatterSectionBackground: "#f3e5e5",
-    firehosePreWrapBackground: "transparent",
-    firehosePreWrapText: "black",
     codeBlockBackground: "#eee",
     codeBlockText: "black",
-    mentionSpanBackground: "#ced0ed",
-    mentionSpanText: "#4649ef",
+    mentionSpanBackground: "#eef",
+    mentionSpanText: "inherit",
+    selfMentionSpanBackground: "#ced0ed",
+    selfMentionSpanText: "#4649ef",
     selectedMentionSpanShadow: "#b4d5ff",
-    selectedMentionSpanBackground: "#ced0ed",
-    selectedMentionSpanText: "#4649ef",
+    puzzleSpanText: "inherit",
+    selectedPuzzleSpanShadow: "#b4d5ff",
     autocompleteBackground: "white",
     autocompleteShadow: "0 1px 5px rgb(0 0 0 / 20%)",
     matchCandidateSelectedBackground: "#e0ecfc",
     documentMessageBackground: "#ddf",
-    guessColorCorrectBackground: "#d4edda",
-    guessColorCorrectIcon: "#155724",
-    guessColorIntermediateBackground: "#fff3cd",
-    guessColorIntermediateIcon: "#856404",
-    guessColorIncorrectBackground: "#f8d7da",
-    guessColorIncorrectIcon: "#721c24",
-    guessColorRejectedBackground: "#e2e3e5",
-    guessColorRejectedIcon: "#383d41",
-    guessColorPendingBackground: "#fff",
-    guessColorPendingIcon: "#000",
-    guessColorCorrectHoverBackground: "#c3e6cb",
-    guessColorIntermediateHoverBackground: "#ffeeba",
-    guessColorIncorrectHoverBackground: "#f1c0c5",
-    guessColorRejectedHoverBackground: "#d1d2d3",
-    guessColorPendingHoverBackground: "#eee",
     avatarInitialText: "#ffffff",
     avatarInitialBackground: "#000000",
     avatarSelfBorder: "#0D6EFD",
@@ -161,17 +175,46 @@ export const lightTheme: Theme = {
     announcementToastBackground: "white",
     announcementToastText: "black",
     announcementToastBorder: "rgba(0, 0, 0, 0.1)",
-    replyChatMessageBackground: "#e0f0ff",
     hoverChatMessageBackground: "#f0f0f0",
     systemChatMessageBackground: "#e0e0e0",
     pinnedChatMessageBackground: "#ffff70",
+    pinnedMessageBackground: "#ffff70",
+    pulseChatMessageBackground: "rgb(255 193 7 / 70%)",
+    replyChatMessageBackground: "#e0f0ff",
+    replyingToBackground: "#eee",
     replyButtonText: "#666",
     hoverReplyButtonText: "#000",
-    replyingToBackground: "#eee",
+    chatActionHoverBackground: "#e0ecfc",
+    ownReactionBackground: "#ced0ed",
+    ownReactionBorder: "var(--bs-primary)",
+    chatBadgeText: "white",
+    missedMessagesBadgeBackground: "var(--bs-danger)",
     fancyEditorBackground: "#eee",
-    puzzleMetadataBackground: "white",
     navBarBottomBorder: "#6c757d",
+    navBarBackground: "#f0f0f0",
+    setupPageHeaderBackground: "#f0f0f0",
+    setupPageCircuitBreakerHeaderBackground: "#eef",
     jumbotronBackground: "#e9ecef",
+    bookmarkedIcon: "var(--bs-warning)",
+    priorityHighIcon: "red",
+    lockedPuzzleStripe: "rgb(128 128 128 / 10%)",
+    notesHeaderShadow: "rgb(0 0 0 / 20%)",
+    presence: {
+      online: "var(--bs-success)",
+      idle: "var(--bs-warning)",
+      away: "var(--bs-secondary)",
+    },
+    historyActiveInteraction: "var(--bs-success)",
+    historySolvedIcon: "var(--bs-success)",
+    resolvedCommentMarkBackground: "var(--bs-success)",
+    whiteboardCursorOutline: "#fff",
+    metaBadgeBackground: "var(--bs-warning)",
+    metaBadgeText: "#000",
+    whiteboardStuckEdge: "var(--bs-danger)",
+    whiteboardFinishedTick: "var(--bs-success)",
+    whiteboardUnsolvedInside: "var(--bs-warning)",
+    whiteboardPreviewChanged: "var(--bs-pink)",
+    whiteboardBackground: "#fff",
     guess: {
       correct: {
         background: "#f0fff0",
@@ -203,6 +246,11 @@ export const lightTheme: Theme = {
       noAnswers: "#dfdfff",
       unsolved: "#f0f0f0",
       solved: "#dfffdf",
+    },
+    miniMapSolvedness: {
+      noAnswers: "#5c7cfa",
+      unsolved: "#adb5bd",
+      solved: "#2f9e44",
     },
     contributionsGraph: ["#ebedf0", "#c6e48b", "#7bc96f", "#239a3b", "#196127"],
   },
@@ -242,49 +290,29 @@ export const darkTheme: Theme = {
   colors: {
     background: "var(--bs-dark-bg-subtle)",
     text: "var(--bs-body-color)",
+    textSecondary: "#aaa",
+    border: "var(--bs-border-color)",
     primary: "var(--bs-primary)",
     secondary: "var(--bs-secondary)",
-    muted: "#6c757d",
-    danger: "var(--bs-danger)",
-    warning: "var(--bs-warning)",
-    info: "var(--bs-info)",
-    success: "var(--bs-success)",
     callStateIcon: "#f8d7da",
     mutedIconBorder: "#6fa8dc",
     deafenedIconBorder: "#6fa8dc",
-    mutedIconText: "black",
-    deafenedIconText: "white",
-    remoteMuteButtonHoverBackground: "rgb(200 200 200 / 50%)",
-    remoteMuteButtonHoverText: "#ccc",
+    mutedIconText: "red",
+    localMutedIconText: "black",
     chatterSectionBackground: "#333",
-    firehosePreWrapBackground: "#333",
-    firehosePreWrapText: "white",
     codeBlockBackground: "#333",
     codeBlockText: "white",
-    mentionSpanBackground: "#4649ef",
-    mentionSpanText: "#fff",
+    mentionSpanBackground: "#444",
+    mentionSpanText: "inherit",
+    selfMentionSpanBackground: "#4649ef",
+    selfMentionSpanText: "#fff",
     selectedMentionSpanShadow: "#b4d5ff",
-    selectedMentionSpanBackground: "#4649ef",
-    selectedMentionSpanText: "#fff",
+    puzzleSpanText: "inherit",
+    selectedPuzzleSpanShadow: "#b4d5ff",
     autocompleteBackground: "#333",
     autocompleteShadow: "0 1px 5px rgb(255 255 255 / 20%)",
     matchCandidateSelectedBackground: "#444",
     documentMessageBackground: "#333",
-    guessColorCorrectBackground: "#155724",
-    guessColorCorrectHoverBackground: "#11461b",
-    guessColorCorrectIcon: "#d4edda",
-    guessColorIncorrectBackground: "#721c24",
-    guessColorIncorrectHoverBackground: "#5e171d",
-    guessColorIncorrectIcon: "#f8d7da",
-    guessColorIntermediateBackground: "#856404",
-    guessColorIntermediateHoverBackground: "#6e5303",
-    guessColorIntermediateIcon: "#fff3cd",
-    guessColorPendingBackground: "#333",
-    guessColorPendingHoverBackground: "#444",
-    guessColorPendingIcon: "#fff",
-    guessColorRejectedBackground: "#383d41",
-    guessColorRejectedHoverBackground: "#2e3238",
-    guessColorRejectedIcon: "#e2e3e5",
     avatarInitialText: "#ffffff",
     avatarInitialBackground: "#000000",
     avatarSelfBorder: "#6fa8dc",
@@ -294,17 +322,46 @@ export const darkTheme: Theme = {
     announcementToastBackground: "#333",
     announcementToastText: "white",
     announcementToastBorder: "rgba(255, 255, 255, 0.1)",
-    replyChatMessageBackground: "rgb(0, 56, 109)",
-    hoverChatMessageBackground: "rgb(52, 52, 52)",
+    hoverChatMessageBackground: "#222",
     systemChatMessageBackground: "rgb(31, 31, 31)",
     pinnedChatMessageBackground: "rgb(92, 56, 17)",
-    replyButtonText: "#666",
-    hoverReplyButtonText: "#000",
+    pinnedMessageBackground: "rgb(92, 56, 17)",
+    pulseChatMessageBackground: "rgb(255 193 7 / 70%)",
+    replyChatMessageBackground: "rgb(0, 56, 109)",
     replyingToBackground: "#383838",
+    replyButtonText: "#aaa",
+    hoverReplyButtonText: "#fff",
+    chatActionHoverBackground: "#444",
+    ownReactionBackground: "#4649ef",
+    ownReactionBorder: "var(--bs-primary)",
+    chatBadgeText: "white",
+    missedMessagesBadgeBackground: "var(--bs-danger)",
     fancyEditorBackground: "#383838",
-    puzzleMetadataBackground: "black",
     navBarBottomBorder: "#6c757d",
+    navBarBackground: "#333333",
+    setupPageHeaderBackground: "#333333",
+    setupPageCircuitBreakerHeaderBackground: "#333355",
     jumbotronBackground: "inherit",
+    bookmarkedIcon: "var(--bs-warning)",
+    priorityHighIcon: "red",
+    lockedPuzzleStripe: "rgb(128 128 128 / 10%)",
+    notesHeaderShadow: "rgb(0 0 0 / 20%)",
+    presence: {
+      online: "var(--bs-success)",
+      idle: "var(--bs-warning)",
+      away: "var(--bs-secondary)",
+    },
+    historyActiveInteraction: "var(--bs-success)",
+    historySolvedIcon: "var(--bs-success)",
+    resolvedCommentMarkBackground: "var(--bs-success)",
+    whiteboardCursorOutline: "#fff",
+    metaBadgeBackground: "var(--bs-warning)",
+    metaBadgeText: "#000",
+    whiteboardStuckEdge: "var(--bs-danger)",
+    whiteboardFinishedTick: "var(--bs-success)",
+    whiteboardUnsolvedInside: "var(--bs-warning)",
+    whiteboardPreviewChanged: "var(--bs-pink)",
+    whiteboardBackground: "#141414",
     guess: {
       correct: {
         background: "#155724",
@@ -336,6 +393,11 @@ export const darkTheme: Theme = {
       noAnswers: "rgb(77, 77, 118)",
       unsolved: "rgb(46, 46, 46)",
       solved: "rgb(32, 66, 32)",
+    },
+    miniMapSolvedness: {
+      noAnswers: "#748ffc",
+      unsolved: "#868e96",
+      solved: "#51cf66",
     },
     contributionsGraph: ["#22272e", "#004225", "#006d32", "#30a14e", "#39d353"],
   },

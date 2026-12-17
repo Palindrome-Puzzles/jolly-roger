@@ -4,7 +4,7 @@ import type { Subscription } from "meteor/meteor";
 import { Meteor } from "meteor/meteor";
 import type { Mongo } from "meteor/mongo";
 import Logger from "../Logger";
-import isAdmin, { GLOBAL_SCOPE } from "../lib/isAdmin";
+import { GLOBAL_SCOPE } from "../lib/isAdmin";
 import Hunts from "../lib/models/Hunts";
 import MeteorUsers from "../lib/models/MeteorUsers";
 import type { ProfileFields } from "../lib/models/User";
@@ -13,15 +13,17 @@ import type { SubSubscription } from "./PublicationMerger";
 import PublicationMerger from "./PublicationMerger";
 import publishCursor from "./publications/publishCursor";
 
+// The profile lists (and the member counts and mention completions built
+// from them) leave out accounts made for services, such as the board's
+const notServiceAccounts = { serviceAccount: { $ne: true } };
+
 const profileFields: Record<ProfileFields, 1> = {
   displayName: 1,
   googleAccount: 1,
   discordAccount: 1,
   phoneNumber: 1,
   dingwords: 1,
-  dingwordsOpenMatch: 1,
-  suppressedDingwords: 1,
-  isOffsite: 1,
+  customAvatar: 1,
 };
 
 // This overrides the default set of fields that are published to the
@@ -32,6 +34,17 @@ Accounts.setDefaultPublishFields({
   roles: 1,
   hunts: 1,
   huntTermsAcceptedAt: 1,
+  // Settings only the user's own client reads (dingword matching and mutes,
+  // hunting offsite, board comment notifications, voice dingwords), kept out
+  // of the profile fields every hunt-mate receives
+  dingwordsOpenMatch: 1,
+  isOffsite: 1,
+  boardCommentNotifications: 1,
+  suppressedDingwords: 1,
+  voiceTranscription: 1,
+  voiceDingwords: 1,
+  voiceTranscriptionNudgeDismissed: 1,
+  dingwordAliases: 1,
   ...profileFields,
 });
 
@@ -100,11 +113,24 @@ const makeHuntFilterTransform = (
 ): ((user: Partial<Meteor.User>) => Partial<Meteor.User>) => {
   const huntSet = new Set(hunts);
   return (u) => {
-    return {
-      ...u,
-      hunts: u.hunts?.filter((h) => huntSet.has(h)),
-    };
+    if (u.hunts) {
+      return {
+        ...u,
+        hunts: u.hunts?.filter((h) => huntSet.has(h)),
+      };
+    }
+    return u;
   };
+};
+
+// For privacy, only expose the primary email (emails[0]) to other users.
+const filterToPrimaryEmail = (
+  u: Partial<Meteor.User>,
+): Partial<Meteor.User> => {
+  if (u.emails) {
+    return { ...u, emails: u.emails.slice(0, 1) };
+  }
+  return u;
 };
 
 Meteor.publish("displayNames", async function (huntId: unknown) {
@@ -142,7 +168,7 @@ Meteor.publish("avatars", async function (huntId: unknown) {
 
     return MeteorUsers.find(
       { hunts: huntId },
-      { projection: { discordAccount: 1 } },
+      { projection: { discordAccount: 1, customAvatar: 1 } },
     );
   });
 
@@ -159,7 +185,7 @@ Meteor.publish("allProfiles", async function () {
     { hunts: 1 },
     (u) => {
       return MeteorUsers.find(
-        { hunts: { $in: u.hunts ?? [] } },
+        { hunts: { $in: u.hunts ?? [] }, ...notServiceAccounts },
         {
           projection: {
             "emails.address": 1,
@@ -169,7 +195,10 @@ Meteor.publish("allProfiles", async function () {
         },
       );
     },
-    (u) => makeHuntFilterTransform(u.hunts),
+    (u) => {
+      const huntFilter = makeHuntFilterTransform(u.hunts);
+      return (published) => filterToPrimaryEmail(huntFilter(published));
+    },
   );
 
   return undefined;
@@ -191,7 +220,7 @@ Meteor.publish("huntProfiles", async function (huntId: unknown) {
       }
 
       return MeteorUsers.find(
-        { hunts: huntId },
+        { hunts: huntId, ...notServiceAccounts },
         {
           projection: {
             "emails.address": 1,
@@ -201,7 +230,10 @@ Meteor.publish("huntProfiles", async function (huntId: unknown) {
         },
       );
     },
-    (u) => makeHuntFilterTransform(u.hunts),
+    (u) => {
+      const huntFilter = makeHuntFilterTransform(u.hunts);
+      return (published) => filterToPrimaryEmail(huntFilter(published));
+    },
   );
 
   return undefined;
@@ -230,7 +262,10 @@ Meteor.publish("profile", async function (userId: unknown) {
         },
       );
     },
-    (u) => makeHuntFilterTransform(u.hunts),
+    (u) => {
+      const huntFilter = makeHuntFilterTransform(u.hunts);
+      return (published) => filterToPrimaryEmail(huntFilter(published));
+    },
   );
 
   return undefined;
@@ -259,35 +294,4 @@ Meteor.publish("huntRoles", async function (huntId: unknown) {
       },
     );
   });
-});
-
-Meteor.publish("invitedUsers", async function () {
-  if (!this.userId) {
-    return [];
-  }
-
-  if (!isAdmin(await MeteorUsers.findOneAsync(this.userId))) {
-    return [];
-  }
-
-  await republishOnUserChange(this, { "services.password.enroll": 1 }, (_u) => {
-    return MeteorUsers.find(
-      { "services.password.enroll.reason": "enroll" },
-      // Currently, because this is limited to admins only, we don't check that
-      // the user has access to the hunt(s) that the invitation(s) were issued
-      // for.
-      // If this is ever enabled for non-admins, we will need to limit the
-      // hunt(s) that invites are returned for.
-      {
-        fields: {
-          "services.password.enroll.email": 1,
-          "services.password.enroll.when": 1,
-          hunts: 1,
-          ...profileFields,
-        },
-      },
-    );
-  });
-
-  return undefined;
 });

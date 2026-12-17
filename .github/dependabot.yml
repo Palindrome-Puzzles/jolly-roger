@@ -9,14 +9,28 @@ updates:
     ignore:
       # Keep this pinned to the version of Node that we're running
       - dependency-name: "@types/node"
-        versions: [">=23"]
-      # This has tight coupling to the version of SWC, which is provided by
-      # Meteor. Assume we'll upgrade this when we take Meteor upgrades.
+        versions: [ ">=27" ]
+      # This has tight coupling to the version of swc_core built into
+      # @rspack/binding (and @swc/core), both of which Meteor selects. Assume
+      # we'll upgrade this when we take Meteor upgrades.
       - dependency-name: "@swc/plugin-styled-components"
+      # Meteor selects these versions when we take Meteor upgrades, so they
+      # need to stay compatible with the Meteor version.
+      - dependency-name: "@meteorjs/rspack"
+      - dependency-name: "@rspack/*"
+      # Pinned to the version React Flow's download-image example uses, as
+      # later releases broke that export. Recheck when the example moves on.
+      - dependency-name: "html-to-image"
     groups:
       aws:
         patterns:
           - "@aws-sdk/*"
+      bugsnag:
+        patterns:
+          - "@bugsnag/*"
+      sentry:
+        patterns:
+          - "@sentry/*"
       google:
         patterns:
           - "@googleapis/*"
@@ -24,6 +38,10 @@ updates:
       fontawesome:
         patterns:
           - "@fortawesome/*"
+      i18next:
+        patterns:
+          - "i18next"
+          - "react-i18next"
       react:
         patterns:
           - "react"
@@ -33,10 +51,31 @@ updates:
           - "slate"
           - "slate-history"
           - "slate-react"
-      typescript-eslint:
+      testing-library:
         patterns:
-          - "typescript-eslint"
-          - "@typescript-eslint/*"
+          - "@testing-library/*"
+      stylelint:
+        patterns:
+          - "stylelint"
+          - "stylelint-*"
+      oxlint:
+        patterns:
+          - "oxlint"
+          - "oxlint-tsgolint"
+  # The browser extension's own package
+  - package-ecosystem: "npm"
+    directory: "/extension"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+    groups:
+      fontawesome:
+        patterns:
+          - "@fortawesome/*"
+      react:
+        patterns:
+          - "react"
+          - "react-dom"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

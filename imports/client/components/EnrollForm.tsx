@@ -1,9 +1,9 @@
 import { Accounts } from "meteor/accounts-base";
 import { Meteor } from "meteor/meteor";
-import type { FormEvent } from "react";
+import type { SubmitEvent } from "react";
 import { useCallback, useState } from "react";
 import Button from "react-bootstrap/Button";
-import { useParams } from "react-router-dom";
+import { useParams } from "react-router";
 import updateProfile from "../../methods/updateProfile";
 import {
   AccountFormFrame,
@@ -28,9 +28,7 @@ import {
 // JoinHunt instead.
 const EnrollForm = () => {
   const token = useParams<"token">().token;
-  const [submitState, setSubmitState] = useState<AccountFormSubmitState>(
-    AccountFormSubmitState.IDLE,
-  );
+  const [submitState, setSubmitState] = useState(AccountFormSubmitState.IDLE);
   const [errorMessage, setErrorMessage] = useState<string | undefined>(
     undefined,
   );
@@ -53,7 +51,7 @@ const EnrollForm = () => {
   const formIsValid = password.length > 0 && trimmedDisplayName.length > 0;
 
   const onSubmit = useCallback(
-    (e: FormEvent<HTMLFormElement>) => {
+    (e: SubmitEvent<HTMLFormElement>) => {
       e.preventDefault();
       if (
         submitState !== AccountFormSubmitState.SUBMITTING &&
@@ -61,33 +59,38 @@ const EnrollForm = () => {
         formIsValid
       ) {
         setSubmitState(AccountFormSubmitState.SUBMITTING);
-        void Accounts.resetPassword(token, password, (error?: Error) => {
-          if (error) {
+        // Set the profile first, while the enrollment token is still valid.
+        // This way, if Accounts.resetPassword succeeds but the response is
+        // lost (e.g. spotty connectivity) and Meteor retries it, the profile
+        // is already saved even though the retry will fail.
+        const newProfile = {
+          displayName: trimmedDisplayName,
+          phoneNumber: phoneNumber !== "" ? phoneNumber : undefined,
+          dingwords: [],
+          enrollmentToken: token,
+        };
+        updateProfile.call(newProfile, (profileError?: Error) => {
+          if (profileError) {
             setSubmitState(AccountFormSubmitState.FAILED);
             setErrorMessage(
-              error instanceof Meteor.Error ? error.reason : error.message,
+              profileError instanceof Meteor.Error
+                ? profileError.reason
+                : profileError.message,
             );
-          } else {
-            const newProfile = {
-              displayName: trimmedDisplayName,
-              phoneNumber: phoneNumber !== "" ? phoneNumber : undefined,
-              dingwords: [],
-            };
-            updateProfile.call(newProfile, (innerError?: Error) => {
-              if (innerError) {
-                // This user will have to set their profile manually later.  Oh well.
-                setSubmitState(AccountFormSubmitState.FAILED);
-                setErrorMessage(
-                  innerError instanceof Meteor.Error
-                    ? innerError.reason
-                    : innerError.message,
-                );
-              } else {
-                setSubmitState(AccountFormSubmitState.SUCCESS);
-                setSuccessMessage("Created account successfully");
-              }
-            });
+            return;
           }
+
+          Accounts.resetPassword(token, password, (error?: Error) => {
+            if (error) {
+              setSubmitState(AccountFormSubmitState.FAILED);
+              setErrorMessage(
+                error instanceof Meteor.Error ? error.reason : error.message,
+              );
+            } else {
+              setSubmitState(AccountFormSubmitState.SUCCESS);
+              setSuccessMessage("Created account successfully");
+            }
+          });
         });
       }
     },

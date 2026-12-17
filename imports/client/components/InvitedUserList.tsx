@@ -1,7 +1,11 @@
-import React from "react";
-import { Badge, ListGroup, ListGroupItem } from "react-bootstrap";
-import { Link } from "react-router-dom";
+import type { Meteor } from "meteor/meteor";
+import Badge from "react-bootstrap/Badge";
+import ListGroup from "react-bootstrap/ListGroup";
+import ListGroupItem from "react-bootstrap/ListGroupItem";
+import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
 import styled from "styled-components";
+import { pendingEnrollment } from "../../lib/models/User";
 import RelativeTime from "./RelativeTime";
 
 const ListItemContainer = styled.div`
@@ -21,37 +25,48 @@ const RightItems = styled.div`
   }
 `;
 
+// Lists users with a pending enrollment (invited, but not yet signed up).
+// `huntNames` (hunt id -> name) adds a badge linking to the invite page of
+// the hunt each user was invited to; omit it when the list is already
+// scoped to a single hunt.
 const InvitedUserList = ({
   users,
-  hunts,
+  huntNames,
 }: {
-  users: MeteorUsers[];
-  hunts?: Record<string, string>;
+  users: Meteor.User[];
+  huntNames?: Record<string, string>;
 }) => {
+  const { t } = useTranslation();
+
   return (
     <ListGroup>
       {users.map((user) => {
+        const enrollment = pendingEnrollment(user);
+        const huntId = user.hunts?.[0];
         return (
           <ListGroupItem key={user._id} className="p-1">
             <ListItemContainer>
-              {user.services.password.enroll.email}
+              {enrollment?.email ?? user._id}
               <RightItems>
-                {hunts && (
+                {huntNames && huntId && (
                   <Badge
                     as={Link}
                     bg="info"
-                    to={`/hunts/${user.hunts[0]}/hunters/invite`}
+                    to={`/hunts/${huntId}/hunters/invite`}
                   >
-                    {hunts[user.hunts[0]]}
+                    {huntNames[huntId] ?? huntId}
                   </Badge>
                 )}
-                Last invited
-                <RelativeTime
-                  date={user.services.password.enroll.when}
-                  minimumUnit="minute"
-                  key={`user-${user._id}-invite-time`}
-                  maxElements={2}
-                />
+                {enrollment?.when && (
+                  <>
+                    {t("invitedUsers.lastInvited", "Last invited")}{" "}
+                    <RelativeTime
+                      date={enrollment.when}
+                      minimumUnit="minute"
+                      maxElements={2}
+                    />
+                  </>
+                )}
               </RightItems>
             </ListItemContainer>
           </ListGroupItem>
@@ -60,4 +75,5 @@ const InvitedUserList = ({
     </ListGroup>
   );
 };
+
 export default InvitedUserList;

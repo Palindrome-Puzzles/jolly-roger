@@ -1,14 +1,13 @@
 import { Meteor } from "meteor/meteor";
-import { useSubscribe, useTracker } from "meteor/react-meteor-data";
+import { useTracker } from "meteor/react-meteor-data";
 import { faCopy } from "@fortawesome/free-solid-svg-icons/faCopy";
 import { faEraser } from "@fortawesome/free-solid-svg-icons/faEraser";
 import { faPlus } from "@fortawesome/free-solid-svg-icons/faPlus";
-import { faPuzzlePiece } from "@fortawesome/free-solid-svg-icons/faPuzzlePiece";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import type { MouseEvent } from "react";
-import React, {
+import type React from "react";
+import type { MouseEvent, ReactNode } from "react";
+import {
   useCallback,
-  useEffect,
   useId,
   useImperativeHandle,
   useMemo,
@@ -18,7 +17,6 @@ import React, {
 import Alert from "react-bootstrap/Alert";
 import Badge from "react-bootstrap/Badge";
 import Button from "react-bootstrap/Button";
-import ButtonGroup from "react-bootstrap/ButtonGroup";
 import type { FormControlProps } from "react-bootstrap/FormControl";
 import FormControl from "react-bootstrap/FormControl";
 import FormGroup from "react-bootstrap/FormGroup";
@@ -28,29 +26,27 @@ import InputGroup from "react-bootstrap/InputGroup";
 import ListGroup from "react-bootstrap/ListGroup";
 import ListGroupItem from "react-bootstrap/ListGroupItem";
 import Modal from "react-bootstrap/Modal";
-import OverlayTrigger from "react-bootstrap/OverlayTrigger";
-import Tooltip from "react-bootstrap/Tooltip";
 import { createPortal } from "react-dom";
-import { Link } from "react-router-dom";
+import { Trans, useTranslation } from "react-i18next";
+import { Link } from "react-router";
 import styled from "styled-components";
-import { shortCalendarTimeFormat } from "../../lib/calendarTimeFormat";
 import { formatDiscordName } from "../../lib/discord";
 import isAdmin from "../../lib/isAdmin";
 import type { HuntType } from "../../lib/models/Hunts";
-import MeteorUsers from "../../lib/models/MeteorUsers";
-import Puzzles, { type PuzzleType } from "../../lib/models/Puzzles";
-import { userIsOperatorForHunt } from "../../lib/permission_stubs";
-import puzzlesForHunt from "../../lib/publications/puzzlesForHunt";
+import {
+  huntGrantsRoleByDefault,
+  userIsOperatorForHunt,
+} from "../../lib/permission_stubs";
+import type { UserStatusSummary } from "../../lib/summarizeUserStatuses";
 import clearHuntInvitationCode from "../../methods/clearHuntInvitationCode";
 import demoteOperator from "../../methods/demoteOperator";
 import generateHuntInvitationCode from "../../methods/generateHuntInvitationCode";
 import promoteOperator from "../../methods/promoteOperator";
 import syncHuntDiscordRole from "../../methods/syncHuntDiscordRole";
 import useFocusRefOnFindHotkey from "../hooks/useFocusRefOnFindHotkey";
-import useTypedSubscribe from "../hooks/useTypedSubscribe";
 import Avatar from "./Avatar";
 import CopyToClipboardButton from "./CopyToClipboardButton";
-import RelativeTime from "./RelativeTime";
+import UserStatusBadge from "./UserStatusBadge";
 
 const ProfilesSummary = styled.div`
   text-align: right;
@@ -75,6 +71,10 @@ const ImageBlock = styled.div`
   justify-content: center;
 `;
 
+const StatusBlock = styled.div`
+  margin-left: 0.5rem;
+`;
+
 const OperatorBox = styled.div`
   margin-left: auto;
   padding-right: 0.5rem;
@@ -82,10 +82,6 @@ const OperatorBox = styled.div`
   * {
     margin: 0 0.25rem;
   }
-`;
-
-const StatusDiv = styled.div`
-  margin-left: 0.5rem;
 `;
 
 const StyledCopyToClipboardButton = styled(CopyToClipboardButton)`
@@ -97,76 +93,77 @@ type ModalHandle = {
   show(): void;
 };
 
-const ConfirmationModal = React.forwardRef(
-  (
-    {
-      title,
-      body,
-      action,
-      performAction,
-    }: {
-      title: string;
-      body: string | React.JSX.Element;
-      action: string;
-      performAction: (callback: (e?: Error) => void) => void;
-    },
-    forwardedRef: React.Ref<ModalHandle>,
-  ) => {
-    const [visible, setVisible] = useState(true);
-    const [error, setError] = useState<Error>();
-    const clearError = useCallback(() => setError(undefined), []);
-    const show = useCallback(() => setVisible(true), []);
-    const hide = useCallback(() => {
-      clearError();
-      setVisible(false);
-    }, [clearError]);
-    useImperativeHandle(forwardedRef, () => ({ show }), [show]);
+const ConfirmationModal = ({
+  title,
+  body,
+  action,
+  performAction,
+  variant,
+  ref,
+}: {
+  title: string;
+  body: string | React.JSX.Element;
+  action: string;
+  performAction: (callback: (e?: Error) => void) => void;
+  variant?: string;
+  ref: React.Ref<ModalHandle>;
+}) => {
+  const [visible, setVisible] = useState(true);
+  const [error, setError] = useState<Error>();
+  const clearError = useCallback(() => setError(undefined), []);
+  const show = useCallback(() => setVisible(true), []);
+  const hide = useCallback(() => {
+    clearError();
+    setVisible(false);
+  }, [clearError]);
+  useImperativeHandle(ref, () => ({ show }), [show]);
 
-    const [disabled, setDisabled] = useState(false);
+  const [disabled, setDisabled] = useState(false);
 
-    const onActionClicked = useCallback(() => {
-      performAction((e) => {
-        setDisabled(false);
-        if (e) {
-          setError(e);
-        } else {
-          hide();
-        }
-      });
-      setDisabled(true);
-    }, [performAction, hide]);
+  const onActionClicked = useCallback(() => {
+    performAction((e) => {
+      setDisabled(false);
+      if (e) {
+        setError(e);
+      } else {
+        hide();
+      }
+    });
+    setDisabled(true);
+  }, [performAction, hide]);
 
-    const modal = (
-      <Modal show={visible} onHide={hide}>
-        <Modal.Header closeButton>
-          <Modal.Title>{title}</Modal.Title>
-        </Modal.Header>
-        <Modal.Body>
-          <p>{body}</p>
-          {error && (
-            <Alert variant="danger" dismissible onClose={clearError}>
-              {error.message}
-            </Alert>
-          )}
-        </Modal.Body>
-        <Modal.Footer>
-          <Button variant="secondary" onClick={hide} disabled={disabled}>
-            Cancel
-          </Button>
-          <Button
-            variant="danger"
-            onClick={onActionClicked}
-            disabled={disabled}
-          >
-            {action}
-          </Button>
-        </Modal.Footer>
-      </Modal>
-    );
+  const { t } = useTranslation();
 
-    return createPortal(modal, document.body);
-  },
-);
+  const modal = (
+    <Modal show={visible} onHide={hide}>
+      <Modal.Header closeButton>
+        <Modal.Title>{title}</Modal.Title>
+      </Modal.Header>
+      <Modal.Body>
+        <p>{body}</p>
+        {error && (
+          <Alert variant="danger" dismissible onClose={clearError}>
+            {error.message}
+          </Alert>
+        )}
+      </Modal.Body>
+      <Modal.Footer>
+        <Button variant="secondary" onClick={hide} disabled={disabled}>
+          {t("common.cancel", "Cancel")}
+        </Button>
+        <Button
+          variant={variant ?? "danger"}
+          onClick={onActionClicked}
+          disabled={disabled}
+        >
+          {action}
+        </Button>
+      </Modal.Footer>
+    </Modal>
+  );
+
+  return createPortal(modal, document.body);
+};
 
 const PromoteOperatorModal = ({
   user,
@@ -184,18 +181,25 @@ const PromoteOperatorModal = ({
     [huntId, user._id],
   );
 
+  const { t } = useTranslation();
+
   const body = (
-    <>
-      Are you sure you want to make <strong>{user.displayName}</strong> an
-      operator?
-    </>
+    <Trans
+      i18nKey="hunterList.confirmPromote"
+      t={t}
+      defaults="Are you sure you want to make <strong>{{name}}</strong> an operator?"
+      values={{ name: user.displayName }}
+      components={{
+        strong: <strong />,
+      }}
+    />
   );
 
   return (
     <ConfirmationModal
-      title="Promote Operator"
+      title={t("hunterList.promoteOperator", "Promote Operator")}
       body={body}
-      action="Promote"
+      action={t("hunterList.promoteButton", "Promote")}
       performAction={performAction}
       ref={forwardedRef}
     />
@@ -218,17 +222,25 @@ const DemoteOperatorModal = ({
     [huntId, user._id],
   );
 
+  const { t } = useTranslation();
+
   const body = (
-    <>
-      Are you sure you want to demote <strong>{user.displayName}</strong>?
-    </>
+    <Trans
+      i18nKey="hunterList.confirmDemote"
+      t={t}
+      defaults="Are you sure you want to demote <strong>{{name}}</strong>?"
+      values={{ name: user.displayName }}
+      components={{
+        strong: <strong />,
+      }}
+    />
   );
 
   return (
     <ConfirmationModal
-      title="Demote Operator"
+      title={t("hunterList.demoteOperator", "Demote Operator")}
       body={body}
-      action="Demote"
+      action={t("hunterList.demoteButton", "Demote")}
       performAction={performAction}
       ref={forwardedRef}
     />
@@ -243,10 +255,13 @@ const OperatorControls = ({
   hunt: HuntType;
 }) => {
   const self = useTracker(() => user._id === Meteor.userId(), [user._id]);
-  const { userIsOperator, userIsAdmin } = useTracker(() => {
+  const { userIsOperator, userIsAdmin, operatorByDefault } = useTracker(() => {
     return {
       userIsOperator: userIsOperatorForHunt(user, hunt),
       userIsAdmin: isAdmin(user),
+      // When the hunt makes every member an operator there is nothing to
+      // promote or demote, so only the badge is shown.
+      operatorByDefault: huntGrantsRoleByDefault(hunt, "operator"),
     };
   }, [user, hunt]);
 
@@ -282,8 +297,16 @@ const OperatorControls = ({
     e.preventDefault();
   }, []);
 
+  const { t } = useTranslation();
+
   return (
     <OperatorBox onClick={preventPropagation}>
+      {userIsAdmin && (
+        <Badge bg="success">{t("hunterList.admin", "Admin")}</Badge>
+      )}
+      {userIsOperator && (
+        <Badge bg="primary">{t("hunterList.operator", "Operator")}</Badge>
+      )}
       {renderPromoteModal && (
         <PromoteOperatorModal
           forwardedRef={promoteModalRef}
@@ -298,21 +321,18 @@ const OperatorControls = ({
           huntId={hunt._id}
         />
       )}
-      {userIsAdmin && <Badge bg="success">Admin</Badge>}
-      {userIsOperator ? (
-        <>
-          {!self && (
+      {!operatorByDefault &&
+        (userIsOperator ? (
+          !self && (
             <Button size="sm" variant="warning" onClick={showDemoteModal}>
-              Demote
+              {t("hunterList.demoteButton", "Demote")}
             </Button>
-          )}
-          <Badge bg="info">Operator</Badge>
-        </>
-      ) : (
-        <Button size="sm" variant="warning" onClick={showPromoteModal}>
-          Make operator
-        </Button>
-      )}
+          )
+        ) : (
+          <Button size="sm" variant="warning" onClick={showPromoteModal}>
+            {t("hunterList.makeOperator", "Make operator")}
+          </Button>
+        ))}
     </OperatorBox>
   );
 };
@@ -333,19 +353,43 @@ const GenerateInvitationLinkModal = ({
     [huntId],
   );
 
+  const { t } = useTranslation();
+
   return (
     <ConfirmationModal
       title={
-        isRegenerate ? "Regenerate Invitation Link" : "Generate Invitation Link"
+        isRegenerate
+          ? t(
+              "hunterList.invitationLink.modal.regenerateTitle",
+              "Regenerate Invitation Link",
+            )
+          : t(
+              "hunterList.invitationLink.modal.generateTitle",
+              "Generate Invitation Link",
+            )
       }
       body={
         isRegenerate
-          ? "Are you sure you want to regenerate the invitation link to this hunt? The current link will no longer be valid."
-          : "Generate an invitation link to this hunt? Anyone with access to invite users will see this link, and anyone with the link will be able to join."
+          ? t(
+              "hunterList.invitationLink.modal.regenerateBody",
+              "Are you sure you want to regenerate the invitation link to this hunt? The current link will no longer be valid.",
+            )
+          : t(
+              "hunterList.invitationLink.modal.generateBody",
+              "Generate an invitation link to this hunt? Anyone with access to invite users will see this link, and anyone with the link will be able to join.",
+            )
       }
-      action={isRegenerate ? "Regenerate link" : "Generate link"}
+      action={
+        isRegenerate
+          ? t(
+              "hunterList.invitationLink.modal.regenerateButton",
+              "Regenerate link",
+            )
+          : t("hunterList.invitationLink.modal.generateButton", "Generate link")
+      }
       performAction={performAction}
       ref={forwardedRef}
+      variant={isRegenerate ? "danger" : "primary"}
     />
   );
 };
@@ -364,174 +408,27 @@ const DisableInvitationLinkModal = ({
     [huntId],
   );
 
+  const { t } = useTranslation();
+
   return (
     <ConfirmationModal
-      title="Disable Invitation Link"
-      body="Are you sure you want to disable the invitation link to this hunt? The current link will no longer be valid."
-      action="Disable link"
+      title={t(
+        "hunterList.invitationLink.modal.disableTitle",
+        "Disable Invitation Link",
+      )}
+      body={t(
+        "hunterList.invitationLink.modal.disableBody",
+        "Are you sure you want to disable the invitation link to this hunt? The current link will no longer be valid.",
+      )}
+      action={t(
+        "hunterList.invitationLink.modal.disableButton",
+        "Disable link",
+      )}
       performAction={performAction}
       ref={forwardedRef}
     />
   );
 };
-
-const UserStatusBadge = React.memo(
-  ({
-    statusObj,
-    huntId,
-    huntPuzzles,
-  }: {
-    statusObj: Record<string, any> | null;
-    huntId: string | undefined;
-    huntPuzzles: PuzzleType[];
-  }) => {
-    if (!huntId) {
-      // we don't show statuses on the all list
-      return null;
-    }
-
-    if (!statusObj) {
-      // we should display users as offline if we don't have data on them
-      return (
-        <StatusDiv>
-          <OverlayTrigger placement="top" overlay={<Tooltip>Offline</Tooltip>}>
-            <ButtonGroup size="sm">
-              <Button variant="outline-secondary">Offline</Button>
-            </ButtonGroup>
-          </OverlayTrigger>
-        </StatusDiv>
-      );
-    }
-
-    const [lastSeen, setLastSeen] = useState<Date | null>(
-      statusObj?.status?.at || null,
-    );
-    const [lastPuzzle, setLastPuzzle] = useState<Date | null>(
-      statusObj?.puzzleStatus?.at || null,
-    );
-    const [timeNow, setTimeNow] = useState<Date | null>(new Date() || null);
-    const statusDebounceThreshold = new Date(Date.now() - 2 * 60 * 1000);
-    const relativeDebounceThreshold = new Date(Date.now() - 60 * 1000);
-
-    useEffect(() => {
-      const intervalId = setInterval(() => {
-        setLastSeen(statusObj?.status?.at || null);
-        setLastPuzzle(statusObj?.puzzleStatus?.at || null);
-        setTimeNow(new Date());
-      }, 60 * 1000);
-
-      return () => clearInterval(intervalId);
-    }, [statusObj]);
-
-    const statusDisplay = useMemo(() => {
-      if (!lastSeen) {
-        return null;
-      }
-      const lastStatusRecently =
-        lastSeen && lastSeen >= statusDebounceThreshold;
-      const lastPuzzleRecently =
-        lastPuzzle && lastPuzzle >= statusDebounceThreshold;
-      const puzzleCountdownDebounce =
-        lastPuzzle && lastPuzzle >= relativeDebounceThreshold;
-      const lastSeenRecently = lastStatusRecently || lastPuzzleRecently;
-      const userStatus = statusObj?.status?.status;
-      const puzzleStatus = statusObj?.puzzleStatus?.status;
-      const puzzleId = statusObj?.puzzleStatus?.puzzle;
-      const puzzleName = puzzleId ? huntPuzzles[puzzleId] : null;
-      let statusString = "Online";
-      if (userStatus === "offline" && !lastSeenRecently) {
-        statusString = "Offline";
-      } else if (userStatus === "away" && !lastSeenRecently) {
-        statusString = "Away";
-      }
-
-      const puzzleLabel = (
-        <span>
-          <strong>
-            <FontAwesomeIcon icon={faPuzzlePiece} fixedWidth />
-            &nbsp;
-            {puzzleName?.length > 25
-              ? puzzleName.slice(0, 25) + "..."
-              : puzzleName}
-          </strong>
-          {puzzleStatus !== "online" &&
-          lastPuzzle &&
-          !puzzleCountdownDebounce ? (
-            <span>
-              {" "}
-              <RelativeTime
-                date={lastPuzzle}
-                minimumUnit="second"
-                maxElements={1}
-              />
-            </span>
-          ) : null}{" "}
-        </span>
-      );
-      const tooltip = (
-        <span>
-          {" "}
-          {statusString}
-          {userStatus !== "online" ? (
-            <span>
-              , last seen: {shortCalendarTimeFormat(lastSeen)}&nbsp;(
-              <RelativeTime
-                date={lastSeen}
-                minimumUnit="second"
-                maxElements={1}
-              />
-              )
-            </span>
-          ) : null}
-          {puzzleStatus !== "online" && lastPuzzle
-            ? ", last active on puzzle: " + shortCalendarTimeFormat(lastPuzzle)
-            : lastPuzzle
-              ? ", currently active on puzzle"
-              : null}
-        </span>
-      );
-
-      return (
-        <StatusDiv>
-          <OverlayTrigger
-            placement="top"
-            overlay={<Tooltip>{tooltip}</Tooltip>}
-          >
-            <ButtonGroup size="sm">
-              <Button
-                variant={
-                  statusString === "Online"
-                    ? "success"
-                    : statusString === "Away"
-                      ? "warning"
-                      : "secondary"
-                }
-              >
-                {" "}
-                {/* Button JSX */}
-                {statusString === "Online" ? (
-                  <strong>{statusString}</strong>
-                ) : (
-                  <span>{statusString}</span>
-                )}
-              </Button>
-              {puzzleId ? (
-                <Button
-                  variant="dark"
-                  href={`/hunts/${huntId}/puzzles/${puzzleId}`}
-                >
-                  {puzzleLabel}
-                </Button>
-              ) : null}
-            </ButtonGroup>
-          </OverlayTrigger>
-        </StatusDiv>
-      );
-    }, [statusObj, lastSeen, lastPuzzle, huntPuzzles, timeNow]);
-
-    return statusDisplay;
-  },
-);
 
 const ProfileList = ({
   hunt,
@@ -542,7 +439,8 @@ const ProfileList = ({
   users,
   roles,
   invitationCode,
-  userStatuses,
+  title,
+  presence,
 }: {
   hunt?: HuntType;
   canInvite?: boolean;
@@ -552,9 +450,19 @@ const ProfileList = ({
   users: Meteor.User[];
   roles?: Record<string, string[]>;
   invitationCode?: string;
-  userStatuses?: Record<string, Record<string, Record<string, any>>>;
+  // Replaces the default heading, "List of hunters"
+  title?: ReactNode;
+  // Presence per user, the titles of the puzzles it refers to and the clock
+  // the badges age against (hunt lists only)
+  presence?: {
+    userStatuses: Record<string, UserStatusSummary>;
+    puzzleTitles: Map<string, string>;
+    // The hunt's whiteboard (its hidden puzzle), which links to the board
+    whiteboardPuzzle: string | undefined;
+    now: Date;
+  };
 }) => {
-  const [searchString, setSearchString] = useState<string>("");
+  const [searchString, setSearchString] = useState("");
 
   const searchBarRef = useRef<HTMLInputElement>(null); // Wrong type but I should fix it
   useFocusRefOnFindHotkey(searchBarRef);
@@ -570,6 +478,7 @@ const ProfileList = ({
     const searchKeys = searchString.split(" ");
     const toMatch = searchKeys.filter(Boolean).map((s) => s.toLowerCase());
 
+    /* oxlint-disable typescript/prefer-nullish-coalescing -- boolean || chain where false must fall through */
     const isInteresting = (user: Meteor.User) => {
       // A user is interesting if for every search key, that search key matches
       // one of their fields.
@@ -587,6 +496,7 @@ const ProfileList = ({
         );
       });
     };
+    /* oxlint-enable typescript/prefer-nullish-coalescing */
 
     return isInteresting;
   }, [searchString, roles]);
@@ -603,6 +513,8 @@ const ProfileList = ({
     syncHuntDiscordRole.call({ huntId: hunt._id });
   }, [hunt]);
 
+  const { t } = useTranslation();
+
   const syncDiscordButton = useMemo(() => {
     if (!hunt || !canSyncDiscord) {
       return null;
@@ -610,16 +522,23 @@ const ProfileList = ({
 
     return (
       <FormGroup className="mb-3">
-        <Button variant="warning" onClick={syncDiscord}>
-          Sync this hunt&apos;s Discord role
-        </Button>
+        <div>
+          <Button variant="warning" onClick={syncDiscord}>
+            {t(
+              "hunterList.discordSync.resync",
+              "Sync this hunt's Discord role",
+            )}
+          </Button>
+        </div>
         <FormText>
-          (Click this if people are reporting that they can&apos;t access
-          hunt-specific channels)
+          {t(
+            "hunterList.discordSync.hint",
+            "(Click this if people are reporting that they can't access hunt-specific channels)",
+          )}
         </FormText>
       </FormGroup>
     );
-  }, [hunt, canSyncDiscord, syncDiscord]);
+  }, [hunt, canSyncDiscord, syncDiscord, t]);
 
   const [
     renderGenerateInvitationLinkModal,
@@ -671,32 +590,36 @@ const ProfileList = ({
     const invitationUrl = Meteor.absoluteUrl(`/join/${invitationCode}`);
 
     return (
-      <p>
-        Invitation link:{" "}
-        <StyledCopyToClipboardButton
-          text={invitationUrl}
-          variant="link"
-          aria-label="Copy"
-        >
-          <FontAwesomeIcon icon={faCopy} fixedWidth />
-        </StyledCopyToClipboardButton>
-        {invitationUrl}
-      </p>
+      <FormGroup>
+        <div>
+          {t("hunterList.invitationLink.link", "Active invitation link")}:{" "}
+          <StyledCopyToClipboardButton
+            text={invitationUrl}
+            variant="link"
+            aria-label="Copy"
+          >
+            <FontAwesomeIcon icon={faCopy} />
+          </StyledCopyToClipboardButton>
+          {invitationUrl}
+        </div>
+      </FormGroup>
     );
-  }, [hunt, canInvite, invitationCode]);
+  }, [hunt, canInvite, invitationCode, t]);
 
-  const invitationLinkManagementButtons = useMemo(() => {
+  const invitationLinkManagement = useMemo(() => {
     if (!hunt || !canUpdateHuntInvitationCode) {
       return null;
     }
 
     return (
       <FormGroup className="mb-3">
+        <h4>{t("hunterList.invitationLink.title", "Invite via link")}</h4>
+        {invitationLink}
         {renderGenerateInvitationLinkModal && (
           <GenerateInvitationLinkModal
             forwardedRef={generateInvitationLinkModalRef}
             huntId={hunt._id}
-            isRegenerate={typeof invitationCode !== "undefined"}
+            isRegenerate={invitationCode !== undefined}
           />
         )}
         {renderDisableInvitationLinkModal && (
@@ -705,23 +628,46 @@ const ProfileList = ({
             huntId={hunt._id}
           />
         )}
-        <Button variant="info" onClick={showGenerateInvitationLinkModal}>
-          {invitationCode
-            ? "Regenerate invitation link"
-            : "Generate invitation link"}
-        </Button>
-        {invitationCode && (
+        <div className="mt-1">
           <Button
-            variant="info"
-            className="ms-1"
-            onClick={showDisableInvitationLinkModal}
+            variant={invitationCode ? "warning" : "info"}
+            size="sm"
+            onClick={showGenerateInvitationLinkModal}
           >
-            Disable invitation link
+            {invitationCode
+              ? t(
+                  "hunterList.invitationLink.regenerate",
+                  "Regenerate invitation link",
+                )
+              : t(
+                  "hunterList.invitationLink.generate",
+                  "Generate invitation link",
+                )}
           </Button>
-        )}
+          {invitationCode && (
+            <Button
+              variant="danger"
+              className="ms-1"
+              size="sm"
+              onClick={showDisableInvitationLinkModal}
+            >
+              {t(
+                "hunterList.invitationLink.disable",
+                "Disable invitation link",
+              )}
+            </Button>
+          )}
+        </div>
         <FormText>
-          Manage the public invitation link that can be used by anyone to join
-          this hunt
+          {invitationCode
+            ? t(
+                "hunterList.invitationLink.regenerate.hint",
+                "Anyone with this link is able to join this hunt",
+              )
+            : t(
+                "hunterList.invitationLink.generate.hint",
+                "Anyone with the link will be able to join this hunt",
+              )}
         </FormText>
       </FormGroup>
     );
@@ -729,10 +675,12 @@ const ProfileList = ({
     hunt,
     canUpdateHuntInvitationCode,
     invitationCode,
+    invitationLink,
     renderGenerateInvitationLinkModal,
     showGenerateInvitationLinkModal,
     renderDisableInvitationLinkModal,
     showDisableInvitationLinkModal,
+    t,
   ]);
 
   const inviteToHuntItem = useMemo(() => {
@@ -751,11 +699,11 @@ const ProfileList = ({
           <ImageBlock>
             <FontAwesomeIcon icon={faPlus} />
           </ImageBlock>
-          <strong>Invite someone...</strong>
+          <strong>{t("hunterList.inviteSomeone", "Invite someone")}...</strong>
         </ListItemContainer>
       </ListGroupItem>
     );
-  }, [hunt, canInvite]);
+  }, [hunt, canInvite, t]);
 
   const globalInfo = useMemo(() => {
     if (hunt) {
@@ -764,73 +712,39 @@ const ProfileList = ({
 
     return (
       <Alert variant="info">
-        This shows everyone registered on Jolly Roger, not just those hunting in
-        this year&apos;s Mystery Hunt. For that, go to the hunt page and click
-        on &quot;Hunters&quot;.
+        {t(
+          "hunterList.alert",
+          'This shows everyone registered on Jolly Roger, not just those hunting in this year‘s Mystery Hunt. For that, go to the hunt page and click on "Hunters".',
+        )}
       </Alert>
     );
-  }, [hunt]);
+  }, [hunt, t]);
 
   const searchId = useId();
 
   const matching = users.filter(matcher);
 
-  const huntId = hunt?._id;
-
-  const huntPuzzlesStatus = useTypedSubscribe(puzzlesForHunt, { huntId });
-  const huntPuzzlesLoading = huntPuzzlesStatus();
-
-  const huntPuzzles: PuzzleType[] | [] = useTracker(() =>
-    huntPuzzlesLoading
-      ? []
-      : Puzzles.find({ hunt: huntId })
-          .fetch()
-          .reduce((arr, puz) => {
-            arr[puz._id] = puz.title;
-            return arr;
-          }, {}),
-  );
-
-  const loadInvites = useSubscribe("invitedUsers");
-
-  const invitesLoading = loadInvites();
-
-  const title = useTracker(() => {
-    if (huntId || invitesLoading) {
-      return <h1>List of hunters</h1>;
-    }
-
-    const invitees = MeteorUsers.find({
-      "services.password.enroll": { $exists: true },
-    });
-
-    return (
-      <h1>
-        List of hunters{" "}
-        <Badge as={Link} to="invited" bg="info">
-          Invited <Badge bg="secondary">{invitees.count()}</Badge>
-        </Badge>
-      </h1>
-    );
-  }, [huntId, invitesLoading]);
-
   return (
     <div>
-      {title}
-      <ProfilesSummary>Total hunters: {users.length}</ProfilesSummary>
+      <h1>{title ?? t("hunterList.title", "List of hunters")}</h1>
+      <ProfilesSummary>
+        {t("hunterList.totalHunters", "Total hunters")}: {users.length}
+      </ProfilesSummary>
 
       {syncDiscordButton}
 
-      {invitationLink}
-      {invitationLinkManagementButtons}
+      {invitationLinkManagement}
 
       <FormGroup className="mb-3" controlId={searchId}>
-        <FormLabel>Search</FormLabel>
+        <FormLabel>{t("common.search", "Search")}</FormLabel>
         <InputGroup>
           <FormControl
             type="text"
             ref={searchBarRef}
-            placeholder="search by name, email, phone, Discord..."
+            placeholder={t(
+              "hunterList.searchBy",
+              "search by name, email, phone, Discord...",
+            )}
             value={searchString}
             onChange={onSearchStringChange}
           />
@@ -846,8 +760,6 @@ const ProfileList = ({
         {inviteToHuntItem}
         {matching.map((user) => {
           const name = user.displayName ?? "<no name provided>";
-          const userStatus = userStatuses?.[user._id];
-
           return (
             <ListGroupItem key={user._id} className="p-1">
               <ListItemContainer>
@@ -863,11 +775,17 @@ const ProfileList = ({
                 >
                   {name}
                 </Link>
-                <UserStatusBadge
-                  statusObj={userStatus}
-                  huntId={huntId}
-                  huntPuzzles={huntPuzzles}
-                />
+                {hunt && presence && (
+                  <StatusBlock>
+                    <UserStatusBadge
+                      summary={presence.userStatuses[user._id]}
+                      huntId={hunt._id}
+                      puzzleTitles={presence.puzzleTitles}
+                      whiteboardPuzzle={presence.whiteboardPuzzle}
+                      now={presence.now}
+                    />
+                  </StatusBlock>
+                )}
                 {hunt && canMakeOperator && (
                   <OperatorControls hunt={hunt} user={user} />
                 )}

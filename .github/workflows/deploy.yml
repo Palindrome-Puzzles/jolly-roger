@@ -1,32 +1,48 @@
-name: Build
+name: Deploy to VPS
 
+# Builds the app and deploys it to the VPS, which needs:
+# - the JR_VPS_HOST, JR_VPS_USERNAME and JR_VPS_KEY secrets to reach it over
+#   SSH, and JR_VPS_KNOWN_HOSTS holding its SSH host key (ssh-keyscan's output
+#   for JR_VPS_HOST, checked against the server's own keys)
+# - Node NODE_VERSION (below) installed in jollyrogeruser's nvm
+# - /home/jollyrogeruser/app, where the bundle is unpacked and run from
+# - a jolly-roger systemd unit that runs the bundle, and passwordless sudo for
+#   JR_VPS_USERNAME to restart it
 on:
   push:
     paths-ignore:
-      - "extensions/**"
+      - "extension/**"
     tags:
       - "v*.*.*"
     branches:
       - main
 
+# Every run deploys to the same paths on the VPS, so runs for different refs (a
+# main push and a tag) must not overlap, and none may be cancelled halfway
+# through a deploy. GitHub keeps the running deploy plus only the newest pending
+# one, so the VPS still ends up on the latest push.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: deploy-vps
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # The Node version bundled with the Meteor release in .meteor/release. The
+  # VPS must have the same version installed through nvm (see Deploy).
+  NODE_VERSION: "26.15.0"
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    env:
-      PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: true
+    # Runs queue behind each other, so don't let a hung one hold up the rest for
+    # GitHub's six-hour default
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v3
-        with:
-          node-version: "20.19.5"
+        uses: actions/checkout@v7
 
       - name: Set up environment
         run: |
@@ -34,39 +50,74 @@ jobs:
 
       - name: Install Meteor
         run: |
-          curl "https://install.meteor.com/?release=3.3.2" | sh
+          METEOR_RELEASE="$(sed -e 's/.*@//g' .meteor/release)"
+          curl "https://install.meteor.com/?release=$METEOR_RELEASE" | sh
           meteor --version
+          # The rspack build runs under `#!/usr/bin/env node`, so put the dev
+          # bundle's node first on PATH for the steps after this one (as the
+          # Dockerfile does). meteor prints junk to stdout, so capture the path
+          # over stderr.
+          METEOR_NODE=$(meteor node -e 'console.error(process.execPath);' 2>&1 1>/dev/null)
+          dirname "$METEOR_NODE" >> "$GITHUB_PATH"
+
+      - name: Check Node version
+        run: |
+          METEOR_NODE_VERSION="$(meteor node --version | tail -n 1)"
+          if [[ "$METEOR_NODE_VERSION" != "v$NODE_VERSION" ]]; then
+            echo "::error::Meteor bundles Node $METEOR_NODE_VERSION but NODE_VERSION is $NODE_VERSION; update it here and on the VPS"
+            exit 1
+          fi
 
       - name: Install dependencies
-        run: meteor npm install
+        run: meteor npm ci
 
       - name: Build app
+        env:
+          METEOR_GIT_COMMIT_HASH: ${{ github.sha }}
         run: meteor build --directory ~/${{ github.sha }} --architecture os.linux.x86_64
 
       - name: Setup SSH
-        uses: godaddy-wordpress/setup-secure-shell@v1
+        uses: godaddy-wordpress/setup-secure-shell@271a5975ce9568a792ece5aef4f5f89f441b0d70 # v1
         env:
           PRIVATE_KEY: ${{ secrets.JR_VPS_KEY }}
         with:
           ssh-private-key: $PRIVATE_KEY
           add-gh-known-hosts: no
 
+      - name: Pin the VPS host key
+        env:
+          KNOWN_HOSTS: ${{ secrets.JR_VPS_KNOWN_HOSTS }}
+        run: |
+          if [[ -z "$KNOWN_HOSTS" ]]; then
+            echo "::error::Set the JR_VPS_KNOWN_HOSTS secret to the VPS's SSH host key"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+
       - name: Upload
         run: |
           cd ~/${{ github.sha }}
           tar -czf ./jolly-roger.tar.gz ./*
-          scp -o StrictHostKeyChecking=no ~/${{ github.sha }}/jolly-roger.tar.gz ${{ secrets.JR_VPS_USERNAME }}@${{ secrets.JR_VPS_HOST }}:/home/jollyrogeruser/app
+          scp -o StrictHostKeyChecking=yes ~/${{ github.sha }}/jolly-roger.tar.gz ${{ secrets.JR_VPS_USERNAME }}@${{ secrets.JR_VPS_HOST }}:/home/jollyrogeruser/app
 
       - name: Deploy
-        uses: JimCronqvist/action-ssh@master
-        with:
-          hosts: "${{ secrets.JR_VPS_USERNAME }}@${{ secrets.JR_VPS_HOST }}"
-          privateKey: ${{ secrets.JR_VPS_KEY }}
-          command: |
-            export PATH="/home/jollyrogeruser/.nvm/versions/node/v20.19.6/bin:$PATH"
-            cd /home/jollyrogeruser/app
-            tar -xzf jolly-roger.tar.gz
-            rm jolly-roger.tar.gz
-            cd bundle/programs/server
-            npm install
-            sudo systemctl restart jolly-roger
+        # Stop at the first failure (ssh exits with the script's status), and
+        # leave the live bundle alone when the VPS lacks the Node this build
+        # needs
+        run: |
+          ssh -o StrictHostKeyChecking=yes ${{ secrets.JR_VPS_USERNAME }}@${{ secrets.JR_VPS_HOST }} bash --login -s <<'EOF'
+          set -eu
+          NODE_BIN=/home/jollyrogeruser/.nvm/versions/node/v${{ env.NODE_VERSION }}/bin
+          if [ ! -x "$NODE_BIN/node" ]; then
+            echo "Node v${{ env.NODE_VERSION }} isn't installed for jollyrogeruser" >&2
+            exit 1
+          fi
+          export PATH="$NODE_BIN:$PATH"
+          cd /home/jollyrogeruser/app
+          tar -xzf jolly-roger.tar.gz
+          rm jolly-roger.tar.gz
+          cd bundle/programs/server
+          npm install
+          sudo systemctl restart jolly-roger
+          EOF

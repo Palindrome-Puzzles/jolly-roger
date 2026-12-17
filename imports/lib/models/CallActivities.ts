@@ -1,18 +1,29 @@
-import { Mongo } from "meteor/mongo";
 import { z } from "zod";
+import { foreignKey } from "../typedModel/customTypes";
+import type { ModelType } from "../typedModel/Model";
+import Model from "../typedModel/Model";
 
-export interface CallActivity {
-  _id: string; // Required for Meteor collections
-  user: string; // The user ID associated with the activity
-  // Add other fields as needed if you later expand functionality
-  // For example:
-  hunt: string;
-  ts: Date;
-  call: string; // Puzzle ID if related to a puzzle
-}
+const CallActivity = z.object({
+  ts: z.date(),
+  hunt: foreignKey,
+  call: foreignKey,
+  user: foreignKey,
+  speaking: z.boolean(),
+});
 
-export const CallActivities = new Mongo.Collection<CallActivity>(
-  "callActivities",
+const CallActivities = new Model("jr_call_activities", CallActivity);
+CallActivities.addIndex(
+  {
+    ts: 1,
+    call: 1,
+    user: 1,
+  },
+  { unique: true },
 );
+CallActivities.addIndex({
+  hunt: 1,
+  ts: 1,
+});
+export type CallActivityType = ModelType<typeof CallActivities>;
 
 export default CallActivities;

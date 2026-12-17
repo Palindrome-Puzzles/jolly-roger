@@ -10,8 +10,10 @@ import {
   useRef,
   useState,
 } from "react";
+import { useTranslation } from "react-i18next";
 import { logger as defaultLogger } from "../../Logger";
 import { groupedBy } from "../../lib/listUtils";
+import MeteorUsers from "../../lib/models/MeteorUsers";
 import ConnectAcks from "../../lib/models/mediasoup/ConnectAcks";
 import Consumers from "../../lib/models/mediasoup/Consumers";
 import type { PeerType } from "../../lib/models/mediasoup/Peers";
@@ -21,12 +23,27 @@ import type { RouterType } from "../../lib/models/mediasoup/Routers";
 import Routers from "../../lib/models/mediasoup/Routers";
 import type { TransportType } from "../../lib/models/mediasoup/Transports";
 import Transports from "../../lib/models/mediasoup/Transports";
+import Puzzles from "../../lib/models/Puzzles";
 import mediasoupAckConsumer from "../../methods/mediasoupAckConsumer";
 import mediasoupAckPeerRemoteMute from "../../methods/mediasoupAckPeerRemoteMute";
 import mediasoupConnectTransport from "../../methods/mediasoupConnectTransport";
 import mediasoupSetPeerState from "../../methods/mediasoupSetPeerState";
 import mediasoupSetProducerPaused from "../../methods/mediasoupSetProducerPaused";
+import type {
+  BrowserCallCommand,
+  BrowserCallPerson,
+  BrowserCallState,
+} from "../browserCall";
+import { raiseFindMeNotification } from "../browserCall";
+import getAudioStream, {
+  PREFERRED_AUDIO_DEVICE_STORAGE_KEY,
+} from "../getAudioStream";
+import { trace } from "../tracing";
 import useBlockUpdate from "./useBlockUpdate";
+import { useBrowserCallTab } from "./useBrowserCall";
+import useMediaSessionMute from "./useMediaSessionMute";
+import useObservedFind from "./useObservedFind";
+import useSpeakingPeers from "./useSpeakingPeers";
 
 const logger = defaultLogger.child({ label: "useCallState" });
 
@@ -100,14 +117,30 @@ export type CallState = (
   // after a server disconnection (rather than a user hang-up) since the state
   // there shouldn't be considered to have changed.
   allowInitialPeerStateNotification: boolean;
-  initialMuted?: boolean;
+  // Whether the user asked to join muted, so the notice about being muted on
+  // joining a big call isn't shown for a mute they chose; cleared once the
+  // user changes their own mute.
+  initialMuted: boolean;
   remoteMutedBy: string | undefined;
+  error: Error | undefined;
+};
+
+export type JoinCallOptions = {
+  muted?: boolean;
+};
+
+// A join asked for while another tab of this browser holds a call: the page
+// shows it, and the user confirms (hanging that call up first) or cancels
+export type JoinElsewherePrompt = {
+  call: BrowserCallState;
+  confirm: () => void;
+  cancel: () => void;
 };
 
 export type Action =
   | { type: "request-capture" }
   | { type: "capture-error"; error: Error }
-  | { type: "join-call"; audioState: AudioState; initialMute?: boolean }
+  | { type: "join-call"; audioState: AudioState; initialMuted?: boolean }
   | { type: "set-device"; device: types.Device | undefined }
   | {
       type: "set-transport";
@@ -122,7 +155,11 @@ export type Action =
   | { type: "set-router"; router: RouterType | undefined }
   | { type: "leave-call" }
   | { type: "toggle-mute" }
+  // Idempotent form of toggle-mute for push-to-talk, whose keydown and keyup
+  // dispatch independently and may land after the call has ended
+  | { type: "set-muted"; muted: boolean }
   | { type: "toggle-deafen" }
+  | { type: "set-deafened"; deafened: boolean }
   | { type: "dismiss-peer-state-notification" }
   | { type: "set-remote-muted"; remoteMutedBy: string }
   | { type: "dismiss-remote-muted" }
@@ -152,7 +189,9 @@ const INITIAL_STATE: CallState = {
   otherPeers: [] as PeerType[],
   peerStreams: new Map<string, MediaStream>(),
   allowInitialPeerStateNotification: false,
+  initialMuted: false,
   remoteMutedBy: undefined,
+  error: undefined,
 };
 
 function reducer(state: CallState, action: Action): CallState {
@@ -161,22 +200,26 @@ function reducer(state: CallState, action: Action): CallState {
     case "request-capture":
       return { ...state, callState: CallJoinState.REQUESTING_STREAM };
     case "capture-error":
-      return { ...state, callState: CallJoinState.STREAM_ERROR };
-    case "join-call":
-      action.audioState.mediaSource?.getAudioTracks().forEach((track) => {
-        track.enabled = !(action.initialMute ?? false);
-      });
+      return {
+        ...state,
+        callState: CallJoinState.STREAM_ERROR,
+        error: action.error,
+      };
+    case "join-call": {
+      const initialMuted = action.initialMuted ?? false;
       return {
         ...state,
         callState: CallJoinState.IN_CALL,
         audioState: action.audioState,
         audioControls: {
-          muted: action.initialMute ?? false,
+          muted: initialMuted,
           deafened: false,
         },
         allowInitialPeerStateNotification: true,
-        initialMuted: action.initialMute ?? false,
+        initialMuted,
+        error: undefined,
       };
+    }
     case "set-device":
       return {
         ...state,
@@ -219,6 +262,27 @@ function reducer(state: CallState, action: Action): CallState {
           deafened: false,
         },
         allowInitialPeerStateNotification: false,
+        initialMuted: false,
+        remoteMutedBy: undefined,
+      };
+    }
+    case "set-muted": {
+      if (
+        state.callState !== CallJoinState.IN_CALL ||
+        state.audioControls.muted === action.muted
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        audioControls: {
+          muted: action.muted,
+          // Unmuting undeafens, as toggle-mute does; muting leaves a deafen
+          // in place so undeafening later doesn't open the mic
+          deafened: action.muted ? state.audioControls.deafened : false,
+        },
+        allowInitialPeerStateNotification: false,
+        initialMuted: false,
         remoteMutedBy: undefined,
       };
     }
@@ -235,6 +299,23 @@ function reducer(state: CallState, action: Action): CallState {
         allowInitialPeerStateNotification: false,
         remoteMutedBy: undefined,
       };
+    case "set-deafened": {
+      if (
+        state.callState !== CallJoinState.IN_CALL ||
+        state.audioControls.deafened === action.deafened
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        audioControls: {
+          muted: state.audioControls.muted,
+          deafened: action.deafened,
+        },
+        allowInitialPeerStateNotification: false,
+        remoteMutedBy: undefined,
+      };
+    }
     case "dismiss-peer-state-notification":
       return {
         ...state,
@@ -276,10 +357,9 @@ function reducer(state: CallState, action: Action): CallState {
 
         switch (action.selfPeer.initialPeerState) {
           case "active":
-            audioControls = {
-              muted: state.initialMuted ?? false,
-              deafened: false,
-            };
+            // Nothing to impose, so whatever the user has chosen stands: a
+            // muted join, a push-to-talk press made while joining, or their
+            // state from before a reconnect
             break;
           case "muted":
             audioControls = {
@@ -319,8 +399,10 @@ function reducer(state: CallState, action: Action): CallState {
           newStream.addTrack(track);
         });
       newStream.addTrack(action.track);
-      const newPeerStreams = new Map(state.peerStreams);
-      newPeerStreams.set(action.peerId, newStream);
+      const newPeerStreams = new Map([
+        ...state.peerStreams,
+        [action.peerId, newStream],
+      ]);
       return {
         ...state,
         peerStreams: newPeerStreams,
@@ -352,7 +434,7 @@ function reducer(state: CallState, action: Action): CallState {
     case "reset":
       return INITIAL_STATE;
     default:
-      throw new Error();
+      throw new Error("Unexpected action type");
   }
 }
 
@@ -365,6 +447,13 @@ const useTransport = (
   const connectRef = useRef<(() => void) | undefined>(undefined);
 
   const hasParams = !!device && !!transportParams;
+  // Extract turnConfig sub-fields as strings so they can be listed
+  // individually in the useEffect dep array. Using the turnConfig object
+  // directly would cause spurious re-fires because Minimongo returns fresh
+  // clones on every reactive recomputation.
+  const turnConfigUrls = transportParams?.turnConfig?.urls;
+  const turnConfigUsername = transportParams?.turnConfig?.username;
+  const turnConfigCredential = transportParams?.turnConfig?.credential;
   useEffect(() => {
     if (hasParams) {
       const _id = transportParams._id;
@@ -372,6 +461,13 @@ const useTransport = (
       const iceParameters = transportParams.iceParameters;
       const iceCandidates = transportParams.iceCandidates;
       const serverDtlsParameters = transportParams.dtlsParameters;
+      const turnConfig = turnConfigUrls
+        ? {
+            urls: JSON.parse(turnConfigUrls),
+            username: turnConfigUsername!,
+            credential: turnConfigCredential!,
+          }
+        : undefined;
       logger.info("Creating new Mediasoup transport", {
         transportId,
         direction,
@@ -383,9 +479,7 @@ const useTransport = (
         iceParameters: JSON.parse(iceParameters),
         iceCandidates: JSON.parse(iceCandidates),
         dtlsParameters: JSON.parse(serverDtlsParameters),
-        iceServers: transportParams.turnConfig
-          ? [transportParams.turnConfig]
-          : undefined,
+        iceServers: turnConfig ? [turnConfig] : undefined,
         appData: {
           _id,
         },
@@ -444,7 +538,9 @@ const useTransport = (
     transportParams?.iceParameters,
     transportParams?.iceCandidates,
     transportParams?.dtlsParameters,
-    transportParams?.turnConfig,
+    turnConfigUrls,
+    turnConfigUsername,
+    turnConfigCredential,
   ]);
 
   return connectRef;
@@ -489,15 +585,44 @@ type ConsumerState = {
   peerId: string;
 };
 
+// The state to publish, with each person's speaking flag read from the
+// store; keys line up with people by index
+const withSpeaking = (
+  state: BrowserCallState,
+  speakingKeys: string[],
+  speaking: ReadonlySet<string>,
+): BrowserCallState => {
+  if (speaking.size === 0) {
+    return state;
+  }
+  return {
+    ...state,
+    people: state.people.map((person, i) =>
+      !person.muted && speaking.has(speakingKeys[i]!)
+        ? { ...person, speaking: true }
+        : person,
+    ),
+  };
+};
+
 const useCallState = ({
   huntId,
   puzzleId,
   tabId,
+  panelVisible = true,
 }: {
   huntId: string;
   puzzleId: string;
   tabId: string;
-}): [CallState, React.Dispatch<Action>] => {
+  // Whether the full call panel is on screen in this tab, so the navbar's
+  // chip knows to stay out of its way
+  panelVisible?: boolean;
+}): {
+  state: CallState;
+  dispatch: React.Dispatch<Action>;
+  joinCall: (options?: JoinCallOptions) => void;
+  joinElsewhere: JoinElsewherePrompt | undefined;
+} => {
   const [state, dispatch] = useReducer(reducer, INITIAL_STATE);
 
   // If we're currently in a call, block code pushes
@@ -507,15 +632,18 @@ const useCallState = ({
       : undefined,
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies(huntId): We want to reset if the user navigates to a new puzzle
-  // biome-ignore lint/correctness/useExhaustiveDependencies(puzzleId): See above
-  // biome-ignore lint/correctness/useExhaustiveDependencies(tabId): See above
-  useEffect(() => {
-    return () => {
-      logger.debug("huntId/puzzleId/tabId changed, resetting call state");
-      dispatch({ type: "reset" });
-    };
-  }, [huntId, puzzleId, tabId]);
+  useEffect(
+    () => {
+      return () => {
+        logger.debug("huntId/puzzleId/tabId changed, resetting call state");
+        dispatch({ type: "reset" });
+      };
+    },
+    // Note: None of the dependencies (huntId, puzzleId, tabId) are used in the
+    // effect, but we want to reset the call state if the user navigates to a new
+    // puzzle
+    [huntId, puzzleId, tabId],
+  );
 
   useEffect(() => {
     // When mediaSource (the mic capture stream) changes, stop all the tracks.
@@ -528,6 +656,17 @@ const useCallState = ({
       }
     };
   }, [state.audioState?.mediaSource]);
+
+  useEffect(() => {
+    // Likewise close the AudioContext each join makes, or every call leaks
+    // one (and browsers cap how many a page can have open).
+    const audioContext = state.audioState?.audioContext;
+    return () => {
+      if (audioContext && audioContext.state !== "closed") {
+        void audioContext.close();
+      }
+    };
+  }, [state.audioState?.audioContext]);
 
   // We cannot use `useSubscribe` here (nor for 'mediasoup:transports' below)
   // due to the following interactions:
@@ -574,9 +713,8 @@ const useCallState = ({
   }, [state.callState, huntId, puzzleId, tabId]);
 
   const userId = useTracker(() => Meteor.userId(), []);
-  // TODO: consider using useFind once fixed upstream
-  const peers = useTracker(
-    () => Peers.find({ hunt: huntId, call: puzzleId }).fetch(),
+  const peers = useObservedFind(
+    () => Peers.find({ hunt: huntId, call: puzzleId }),
     [huntId, puzzleId],
   );
   const selfPeer = useMemo(() => {
@@ -622,6 +760,7 @@ const useCallState = ({
     }
   }, [router?._id, router?.rtpCapabilities]);
 
+  // oxlint-disable-next-line typescript/no-deprecated
   const rtpCaps = device ? JSON.stringify(device.rtpCapabilities) : undefined;
   const transportSubHandle = useRef<Meteor.SubscriptionHandle | undefined>(
     undefined,
@@ -702,7 +841,7 @@ const useCallState = ({
         },
       });
       return () => {
-        observerPromise.then(
+        void observerPromise.then(
           (handle) => handle.stop(),
           (error) => {
             logger.error("ConnectAcks observeChangesAsync rejected:", error);
@@ -773,7 +912,7 @@ const useCallState = ({
   // A map from track ID to state for that track, including subscription handle,
   // mediasoup Producer, and a call-exactly-once callback function, all of
   // which need careful lifecycle handling and explicit cleanup.
-  const producerMapRef = useRef<Map<string, ProducerState>>(new Map());
+  const producerMapRef = useRef(new Map<string, ProducerState>());
 
   // When producer params change (as a result of the onProduce callback being
   // called below from mediasoup), we need to both release any stream bound to
@@ -784,15 +923,14 @@ const useCallState = ({
   // in `producerMapRef` are written to a new value.
   // Used in the deps array of the effect which consumes those fields and
   // subscribes to 'mediasoup:producer'
-  const [producerParamsGeneration, setProducerParamsGeneration] =
-    useState<number>(0);
+  const [producerParamsGeneration, setProducerParamsGeneration] = useState(0);
 
   // Once we have a ready producer (or producers), we want to be sure that their
   // pause states and server-side mute/deafen states are all appropriately set.
   // Incremented whenever the `producer` of an entry in `producerMapRef` is written
   // to a new values.
   // Used in the deps array of the effect which pauses or resumes the producer.
-  const [producerGeneration, setProducerGeneration] = useState<number>(0);
+  const [producerGeneration, setProducerGeneration] = useState(0);
 
   const onProduce = useCallback(
     (
@@ -857,7 +995,7 @@ const useCallState = ({
       },
     });
     return () => {
-      observerPromise.then(
+      void observerPromise.then(
         (handle) => handle.stop(),
         (error) => {
           logger.error("ProducerServers observeChangesAsync rejected:", error);
@@ -868,7 +1006,6 @@ const useCallState = ({
 
   const producerShouldBePaused =
     state.audioControls?.muted || state.audioControls?.deafened;
-  // biome-ignore lint/correctness/useExhaustiveDependencies(producerParamsGeneration): We want to force this effect to run when producerParams changes
   useEffect(() => {
     logger.debug("producerTracks", { tracks: producerTracks.map((t) => t.id) });
     const activeTrackIds = new Set();
@@ -882,6 +1019,11 @@ const useCallState = ({
           !producerState ||
           producerState.transport !== sendTransport.appData._id
         ) {
+          // Clean up the old entry (producer + subscription) before
+          // replacing it, so we don't leak resources.
+          if (producerState) {
+            cleanupProducerMapEntry(producerMapRef.current, track.id);
+          }
           // Create empty entry, before we attempt to produce for the track
           producerState = {
             transport: (sendTransport.appData as any)._id,
@@ -894,23 +1036,55 @@ const useCallState = ({
           producerMapRef.current.set(track.id, producerState);
           logger.info("Creating Mediasoup producer", { track: track.id });
           // Tell the mediasoup library to produce a stream from this track.
+          const currentProducerState = producerState;
           void (async () => {
-            const newProducer = await sendTransport.produce({
-              track,
-              zeroRtpOnPause: true,
-              stopTracks: false,
-              appData: { trackId: track.id },
-            });
-            logger.debug("got producer", newProducer);
-            const entry = producerMapRef.current.get(track.id);
-            if (entry) {
-              entry.producer = newProducer;
-            } else {
-              logger.error("No entry in producerMapRef for track", {
-                trackId: track.id,
+            try {
+              const newProducer = await sendTransport.produce({
+                track,
+                zeroRtpOnPause: true,
+                stopTracks: false,
+                appData: { trackId: track.id },
               });
+              logger.debug("got producer", newProducer);
+              const entry = producerMapRef.current.get(track.id);
+              if (entry) {
+                entry.producer = newProducer;
+              } else {
+                logger.error("No entry in producerMapRef for track", {
+                  trackId: track.id,
+                });
+              }
+              setProducerGeneration((prevValue) => prevValue + 1);
+            } catch (error) {
+              // Guard against cleaning up a newer entry that replaced
+              // ours while produce() was pending.
+              if (
+                producerMapRef.current.get(track.id) !== currentProducerState
+              ) {
+                return;
+              }
+
+              // We expect two specific errors from the transport-closed
+              // race: InvalidStateError (transport was already closed
+              // before produce() checked) and AwaitQueueStoppedError
+              // (transport closed while produce() was queued). Anything
+              // else is a genuine failure we shouldn't retry.
+              const isTransportClosed =
+                error instanceof Error &&
+                (error.name === "InvalidStateError" ||
+                  error.name === "AwaitQueueStoppedError");
+
+              if (!isTransportClosed) {
+                throw error;
+              }
+
+              logger.warn("produce() failed, cleaning up for retry", {
+                trackId: track.id,
+                error,
+              });
+              cleanupProducerMapEntry(producerMapRef.current, track.id);
+              setProducerParamsGeneration((prevValue) => prevValue + 1);
             }
-            setProducerGeneration((prevValue) => prevValue + 1);
           })();
         }
 
@@ -948,12 +1122,13 @@ const useCallState = ({
   }, [
     sendTransport,
     producerTracks,
+    // Note: producerParamsGeneration isn't actually used in the effect, but we
+    // use it to force this effect to re-run, so it is listed as a dependency
     producerParamsGeneration,
     producerShouldBePaused,
   ]);
 
   // Ensure mute state is respected by mediasoup.
-  // biome-ignore lint/correctness/useExhaustiveDependencies(producerGeneration): We want to force this effect to run when we create a new producer
   useEffect(() => {
     if (producerShouldBePaused !== undefined) {
       // Update producer pause state
@@ -986,7 +1161,14 @@ const useCallState = ({
         }
       });
     }
-  }, [producerTracks, producerShouldBePaused, producerGeneration]);
+  }, [
+    producerTracks,
+    producerShouldBePaused,
+    // Note: producerGeneration isn't actually used in the effect, but we're
+    // using it as a counter to re-trigger the effect when producers are
+    // created, so it is listed as a dependency
+    producerGeneration,
+  ]);
 
   useEffect(() => {
     // If we've been remote-muted, acknowledge to the server and translate into local mute.
@@ -1036,9 +1218,8 @@ const useCallState = ({
 
   // ==========================================================================
   // Consumer (audio from other peers, fetching from server) logic
-  // TODO: consider using useFind once fixed upstream
-  const puzzleConsumers = useTracker(
-    () => Consumers.find({ call: puzzleId }, { sort: { _id: 1 } }).fetch(),
+  const puzzleConsumers = useObservedFind(
+    () => Consumers.find({ call: puzzleId }, { sort: { _id: 1 } }),
     [puzzleId],
   );
   const groupedConsumers = useMemo(() => {
@@ -1046,7 +1227,7 @@ const useCallState = ({
   }, [puzzleConsumers]);
 
   // Map from consumer._id to our working state for that consumer.
-  const consumerMapRef = useRef<Map<string, ConsumerState>>(new Map());
+  const consumerMapRef = useRef(new Map<string, ConsumerState>());
 
   const cleanupConsumer = useCallback(
     (meteorId: string, consumerState: ConsumerState) => {
@@ -1128,13 +1309,14 @@ const useCallState = ({
             }
 
             const consumerState = consumerMapRef.current.get(consumer._id);
-            if (consumerState?.consumer) {
-              if (consumerState.consumer.paused !== paused) {
-                if (paused) {
-                  consumerState.consumer.pause();
-                } else {
-                  consumerState.consumer.resume();
-                }
+            if (
+              consumerState?.consumer &&
+              consumerState.consumer.paused !== paused
+            ) {
+              if (paused) {
+                consumerState.consumer.pause();
+              } else {
+                consumerState.consumer.resume();
               }
             }
           }
@@ -1166,7 +1348,289 @@ const useCallState = ({
     };
   }, [cleanupConsumer]);
 
-  return [state, dispatch];
+  const joinCall = useCallback((options?: JoinCallOptions) => {
+    const muted = options?.muted ?? false;
+    void (async () => {
+      trace("useCallState joinCall", { muted });
+      if (navigator.mediaDevices) {
+        dispatch({ type: "request-capture" });
+        const preferredAudioDeviceId =
+          localStorage.getItem(PREFERRED_AUDIO_DEVICE_STORAGE_KEY) ?? undefined;
+
+        let mediaSource: MediaStream;
+        try {
+          mediaSource = await getAudioStream(preferredAudioDeviceId);
+        } catch (e) {
+          dispatch({ type: "capture-error", error: e as Error });
+          return;
+        }
+
+        // Joining muted: silence the capture before anything can consume
+        // it. Once a producer exists, the pause effect keeps the tracks in
+        // step with the mute state.
+        if (muted) {
+          mediaSource.getAudioTracks().forEach((track) => {
+            track.enabled = false;
+          });
+        }
+
+        const AudioContext =
+          window.AudioContext ||
+          (window as { webkitAudioContext?: AudioContext }).webkitAudioContext;
+        const audioContext = new AudioContext();
+
+        dispatch({
+          type: "join-call",
+          audioState: {
+            mediaSource,
+            audioContext,
+          },
+          initialMuted: muted,
+        });
+      } else {
+        const msg =
+          "Couldn't get local microphone: browser denies access on non-HTTPS origins";
+        dispatch({ type: "capture-error", error: new Error(msg) });
+      }
+    })();
+  }, []);
+
+  // ==========================================================================
+  // The browser's other tabs: while in a call, this tab owns the call channel
+  // (browserCall.ts). It publishes the call on every change and carries out
+  // the commands the other tabs send back.
+  const inCall = state.callState === CallJoinState.IN_CALL;
+  const browserCallTab = useBrowserCallTab();
+  const { t } = useTranslation();
+  const puzzleTitle = useTracker(
+    () => Puzzles.findOne(puzzleId)?.title,
+    [puzzleId],
+  );
+
+  const selfStream = state.audioState?.mediaSource;
+  const speakingStreams = useMemo(() => {
+    const streams = new Map<string, MediaStream>();
+    if (inCall && selfStream) {
+      streams.set("self", selfStream);
+    }
+    state.peerStreams.forEach((stream, peerId) => {
+      streams.set(peerId, stream);
+    });
+    return streams;
+  }, [inCall, selfStream, state.peerStreams]);
+  const speaking = useSpeakingPeers({
+    audioContext: inCall ? state.audioState.audioContext : undefined,
+    streams: speakingStreams,
+  });
+
+  const effectivelyMuted =
+    state.audioControls.muted || state.audioControls.deafened;
+  const { deafened } = state.audioControls;
+  // The people on the call, each with the key their stream has in the
+  // speaking store; the speaking flags themselves are filled in at publish
+  // time so an utterance doesn't re-render the page
+  const { people, speakingKeys } = useTracker((): {
+    people: BrowserCallPerson[];
+    speakingKeys: string[];
+  } => {
+    if (!inCall) {
+      return { people: [], speakingKeys: [] };
+    }
+    const self = Meteor.user();
+    const selfPerson: BrowserCallPerson[] = self
+      ? [
+          {
+            userId: self._id,
+            displayName: self.displayName ?? "",
+            discordAccount: self.discordAccount,
+            isSelf: true,
+            muted: effectivelyMuted,
+            deafened,
+            speaking: false,
+          },
+        ]
+      : [];
+    const others = state.otherPeers.map((peer): BrowserCallPerson => {
+      const user = MeteorUsers.findOne(peer.createdBy);
+      return {
+        userId: peer.createdBy,
+        displayName: user?.displayName ?? "",
+        discordAccount: user?.discordAccount,
+        isSelf: false,
+        muted: peer.muted,
+        deafened: peer.deafened,
+        speaking: false,
+      };
+    });
+    return {
+      people: [...selfPerson, ...others],
+      speakingKeys: [
+        ...selfPerson.map(() => "self"),
+        ...state.otherPeers.map((peer) => peer._id),
+      ],
+    };
+  }, [inCall, state.otherPeers, effectivelyMuted, deafened]);
+
+  const browserCallState = useMemo(
+    (): BrowserCallState => ({
+      huntId,
+      puzzleId,
+      puzzleTitle,
+      people,
+      muted: effectivelyMuted,
+      deafened,
+      panelVisible,
+    }),
+    [
+      huntId,
+      puzzleId,
+      puzzleTitle,
+      people,
+      effectivelyMuted,
+      deafened,
+      panelVisible,
+    ],
+  );
+
+  // The channel's callbacks read through refs so the claim isn't redone on
+  // every change
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const browserCallStateRef = useRef(browserCallState);
+  browserCallStateRef.current = browserCallState;
+  const speakingKeysRef = useRef(speakingKeys);
+  speakingKeysRef.current = speakingKeys;
+  // The find-me notification showing, if any, so it can go when the call
+  // does
+  const findMeNotification = useRef<Notification>(undefined);
+  const onBrowserCallCommand = useCallback(
+    (command: BrowserCallCommand) => {
+      const current = stateRef.current;
+      if (current.callState !== CallJoinState.IN_CALL) {
+        return;
+      }
+      switch (command.command) {
+        case "set-muted":
+          // Unmuting undeafens too, as the panel's own mute button does
+          if (!command.muted && current.audioControls.deafened) {
+            dispatch({ type: "set-deafened", deafened: false });
+          }
+          dispatch({ type: "set-muted", muted: command.muted });
+          break;
+        case "set-deafened":
+          dispatch({ type: "set-deafened", deafened: command.deafened });
+          break;
+        case "leave":
+          dispatch({ type: "leave-call" });
+          break;
+        case "find-me":
+          findMeNotification.current?.close();
+          findMeNotification.current = raiseFindMeNotification(
+            t(
+              "callChip.findMe.title",
+              "Your call on {{puzzle}} is in this tab",
+              {
+                puzzle:
+                  browserCallStateRef.current.puzzleTitle ??
+                  t("callChip.thisPuzzle", "this puzzle"),
+              },
+            ),
+            t("callChip.findMe.body", "Click to go to it."),
+          );
+          break;
+        default:
+          break;
+      }
+    },
+    [t],
+  );
+  const onBrowserCallCommandRef = useRef(onBrowserCallCommand);
+  onBrowserCallCommandRef.current = onBrowserCallCommand;
+
+  useEffect(() => {
+    if (!inCall) {
+      return undefined;
+    }
+    browserCallTab.claimCall(
+      withSpeaking(
+        browserCallStateRef.current,
+        speakingKeysRef.current,
+        speaking.get(),
+      ),
+      (command) => onBrowserCallCommandRef.current(command),
+    );
+    return () => {
+      browserCallTab.releaseCall();
+      findMeNotification.current?.close();
+      findMeNotification.current = undefined;
+    };
+  }, [inCall, browserCallTab, speaking]);
+  // Published on every change of the call, and again whenever the set of
+  // people speaking changes
+  useEffect(() => {
+    const publish = () => {
+      browserCallTab.publish(
+        withSpeaking(browserCallState, speakingKeys, speaking.get()),
+      );
+    };
+    publish();
+    return speaking.subscribe(publish);
+  }, [browserCallTab, browserCallState, speakingKeys, speaking]);
+
+  // One call per browser: a join while another tab holds a call waits on
+  // the user's say-so, whatever button asked for it
+  const [pendingJoin, setPendingJoin] = useState<{
+    options: JoinCallOptions | undefined;
+    call: BrowserCallState;
+  }>();
+  const requestJoin = useCallback(
+    (options?: JoinCallOptions) => {
+      const view = browserCallTab.getSnapshot();
+      if (view && !view.isOwner) {
+        setPendingJoin({ options, call: view.state });
+        return;
+      }
+      joinCall(options);
+    },
+    [browserCallTab, joinCall],
+  );
+  const joinElsewhere = useMemo(
+    (): JoinElsewherePrompt | undefined =>
+      pendingJoin && {
+        call: pendingJoin.call,
+        confirm: () => {
+          setPendingJoin(undefined);
+          browserCallTab.send({ command: "leave" });
+          joinCall(pendingJoin.options);
+        },
+        cancel: () => {
+          setPendingJoin(undefined);
+        },
+      },
+    [pendingJoin, browserCallTab, joinCall],
+  );
+
+  // The keyboard's play/pause key toggles mute while in a call
+  const onToggleMute = useCallback(() => {
+    if (stateRef.current.callState === CallJoinState.IN_CALL) {
+      dispatch({ type: "toggle-mute" });
+    }
+  }, []);
+  useMediaSessionMute({
+    inCall,
+    title: puzzleTitle ?? t("callChip.thisPuzzle", "this puzzle"),
+    onToggleMute,
+  });
+
+  return {
+    state,
+    dispatch,
+    joinCall: requestJoin,
+    joinElsewhere,
+  };
 };
+
+// Exposed for the reducer's unit tests
+export { INITIAL_STATE, reducer };
 
 export default useCallState;

@@ -18,9 +18,11 @@ function flagIsActive(flag: Pick<FeatureFlagType, "type"> | undefined) {
 }
 
 const Flags = {
+  /** @deprecated Use activeAsync on the server */
   active(name: (typeof FlagNames)[number]) {
     check(name, Match.OneOf(...FlagNames));
 
+    // oxlint-disable-next-line typescript/no-deprecated -- the sync variant is for client code
     const flag = FeatureFlags.findOne({ name });
     return flagIsActive(flag);
   },
@@ -43,7 +45,7 @@ const Flags = {
     const checkUpdate = (_id: string, flag?: Partial<FeatureFlagType>) => {
       let newState;
       if (flag) {
-        newState = { ...(state ?? {}), ...flag } as FeatureFlagType;
+        newState = { ...state, ...flag } as FeatureFlagType;
       } else {
         newState = undefined;
       }

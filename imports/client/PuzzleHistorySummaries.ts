@@ -1,6 +1,10 @@
 import { Mongo } from "meteor/mongo";
-import type { PuzzleHistoryItem } from "./UserPuzzleHistory";
+import {
+  PUZZLE_HISTORY_SUMMARIES,
+  type PuzzleHistoryItem,
+} from "../lib/puzzleHistory";
 
+// Pseudo-collection fed by puzzleHistorySummaryForUser
 export default new Mongo.Collection<PuzzleHistoryItem>(
-  "puzzleHistorySummaries",
+  PUZZLE_HISTORY_SUMMARIES,
 );

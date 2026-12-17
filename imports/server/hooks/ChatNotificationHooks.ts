@@ -1,15 +1,17 @@
 import Flags from "../../Flags";
-import {
-  normalizedForDingwordSearch,
-  normalizedMessageDingsUserByDingword,
-} from "../../lib/dingwordLogic";
+import { commentThreadOf } from "../../lib/chatMessagePath";
+import { normalizedForDingwordSearch } from "../../lib/dingwordLogic";
+import isReaction from "../../lib/isReaction";
 import ChatMessages from "../../lib/models/ChatMessages";
 import ChatNotifications from "../../lib/models/ChatNotifications";
 import MeteorUsers from "../../lib/models/MeteorUsers";
-import UserStatuses from "../../lib/models/UserStatuses";
 import nodeIsMention from "../../lib/nodeIsMention";
+import nodeIsPuzzle from "../../lib/nodeIsPuzzle";
 import nodeIsRoleMention from "../../lib/nodeIsRoleMention";
 import { queryOperatorsForHunt } from "../../lib/permission_stubs";
+import boardCommentAudience from "../boardCommentAudience";
+import findDingwordRecipients from "../findDingwordRecipients";
+import Subscribers from "../models/Subscribers";
 import type Hookset from "./Hookset";
 
 const ChatNotificationHooks: Hookset = {
@@ -24,35 +26,39 @@ const ChatNotificationHooks: Hookset = {
     // but @-mentions cannot (they're cheap, doing big-O(message components) work).
 
     const chatMessage = (await ChatMessages.findOneAsync(chatMessageId))!;
+    // A reaction is an emoji on someone else's message, not something said.
+    if (isReaction(chatMessage)) {
+      return;
+    }
     const { sender } = chatMessage;
 
+    // Collect users to notify, recording why (a mention, the dingwords that
+    // matched, or both; a whiteboard thread they're in; a comment on the
+    // whiteboard card of a puzzle they're on), and create notifications at
+    // the end.
+    const usersToNotify = new Map<
+      string,
+      { mentioned: boolean; dingwords: Set<string>; cardPuzzle?: string }
+    >();
+    const reasonFor = (userId: string) => {
+      let reason = usersToNotify.get(userId);
+      if (!reason) {
+        reason = { mentioned: false, dingwords: new Set() };
+        usersToNotify.set(userId, reason);
+      }
+      return reason;
+    };
+    const notifyMention = (userId: string) => {
+      reasonFor(userId).mentioned = true;
+    };
+    const notifyDingwords = (userId: string, words: string[]) => {
+      const reason = reasonFor(userId);
+      words.forEach((word) => reason.dingwords.add(word));
+    };
     if (!sender) {
       // Don't notify for system messages.
       return;
     }
-
-    await UserStatuses.upsertAsync(
-      {
-        hunt: chatMessage.hunt,
-        user: sender,
-        type: "puzzleStatus",
-      },
-      {
-        $set: {
-          status: "chat",
-          puzzle: chatMessage.puzzle,
-        },
-      },
-    );
-
-    // Collect users to notify into a Map, and then create notifications at the end.
-    const usersToNotify = new Map<string, string[]>();
-
-    const addUserToNotify = (userId: string, words: string[] = []) => {
-      const existing = usersToNotify.get(userId) || [];
-      // Combine unique words
-      usersToNotify.set(userId, [...new Set([...existing, ...words])]);
-    };
 
     // Notify for @-mentions in message.
     await Promise.all(
@@ -65,77 +71,136 @@ const ChatNotificationHooks: Hookset = {
             const mentionedUser =
               await MeteorUsers.findOneAsync(mentionedUserId);
             if (mentionedUser?.hunts?.includes(chatMessage.hunt)) {
-              addUserToNotify(mentionedUserId);
+              notifyMention(mentionedUserId);
             }
           }
         }
-        if (nodeIsRoleMention(child) && child.roleId === "operator") {
-          const allOperators = await MeteorUsers.find(
-            queryOperatorsForHunt({ _id: chatMessage.hunt }),
-          ).mapAsync((u) => u._id);
+        if (nodeIsRoleMention(child)) {
+          const roleId = child.roleId;
+          if (roleId === "operator") {
+            // First check for all active operators
+            const subscribed = await Subscribers.find({
+              name: "operators",
+              [`context.${chatMessage.hunt}`]: true,
+            }).mapAsync((l) => l.user);
 
-          for (const opId of allOperators) {
-            if (opId !== sender) addUserToNotify(opId);
+            const allOperators = await MeteorUsers.find(
+              queryOperatorsForHunt({ _id: chatMessage.hunt }),
+            ).mapAsync((u) => u._id);
+
+            const active = new Set(allOperators).intersection(
+              new Set(subscribed),
+            );
+            active.delete(sender); // don't notify self
+            if (active.size > 0) {
+              active.forEach((userId) => notifyMention(userId));
+            } else {
+              // No active operators; fall back to all operators
+              allOperators.forEach((userId) => {
+                if (userId !== sender) {
+                  notifyMention(userId);
+                }
+              });
+            }
+          } else {
+            roleId satisfies never;
           }
         }
       }),
     );
 
+    // A reply in a whiteboard comment thread goes to whoever left the comment
+    // and everyone who has replied so far, as long as they're still in the
+    // hunt. Those rows are neither mentions nor dingwords, so muting
+    // dingwords on the board clears them too.
+    if (chatMessage.thread) {
+      const root = await ChatMessages.findOneAsync(chatMessage.thread, {
+        projection: { sender: 1 },
+      });
+      const earlierReplies = await ChatMessages.find(
+        {
+          thread: chatMessage.thread,
+          timestamp: { $lte: chatMessage.timestamp },
+        },
+        { projection: { sender: 1, content: 1, parentId: 1 } },
+      ).fetchAsync();
+      const participants = new Set<string>();
+      [root, ...earlierReplies.filter((m) => !isReaction(m))].forEach((m) => {
+        if (m?.sender && m.sender !== sender) participants.add(m.sender);
+      });
+      if (participants.size > 0) {
+        const stillInHunt = await MeteorUsers.find(
+          { _id: { $in: [...participants] }, hunts: chatMessage.hunt },
+          { projection: { _id: 1 } },
+        ).mapAsync((u) => u._id);
+        stillInHunt.forEach((userId) => reasonFor(userId));
+      }
+    }
+
     // Respect feature flag.
     if (!(await Flags.activeAsync("disable.dingwords"))) {
       const normalizedText = normalizedForDingwordSearch(chatMessage);
 
-      // Find all users who are in this hunt with dingwords set.
-      for await (const u of MeteorUsers.find(
-        {
-          hunts: chatMessage.hunt,
-          "dingwords.0": { $exists: true },
-          _id: { $ne: sender }, // Avoid making users ding themselves
-        },
-        {
-          projection: {
-            _id: 1,
-            dingwords: 1,
-            dingwordsOpenMatch: 1,
-            suppressedDingwords: 1,
-          },
-        },
-      )) {
-        const matches = normalizedMessageDingsUserByDingword(normalizedText, u);
-        // Filter out matches that are suppressed for this specific puzzle
-        const puzzleSuppressed =
-          u.suppressedDingwords?.[chatMessage.hunt]?.[chatMessage.puzzle] || [];
-        if (!puzzleSuppressed.includes("__ALL__")) {
-          const activeMatches = matches.filter(
-            (word) => !puzzleSuppressed.includes(word),
-          );
-          if (activeMatches.length > 0) {
-            addUserToNotify(u._id, activeMatches);
-          }
-        }
-      }
+      const recipients = await findDingwordRecipients({
+        hunt: chatMessage.hunt,
+        puzzle: chatMessage.puzzle,
+        normalizedText,
+        // Avoid making users ding themselves.
+        exclude: [sender],
+      });
+      recipients.forEach((matches, userId) => notifyDingwords(userId, matches));
     }
 
-    const notificationPromises: Promise<string>[] = [];
-
-    // Create notifications for each user who should be dinged by this message.
-    usersToNotify.forEach((words, userId) => {
-      notificationPromises.push(
-        ChatNotifications.insertAsync({
-          user: userId,
-          sender,
-          puzzle: chatMessage.puzzle,
-          hunt: chatMessage.hunt,
-          content: chatMessage.content,
-          timestamp: chatMessage.timestamp,
-          message: chatMessage._id,
-          // Store the matches so the UI knows which word to offer to ignore
-          dingwords: words.length > 0 ? words : undefined,
-        }),
-      );
+    // A new comment on a puzzle's card on the whiteboard goes to the people
+    // on that puzzle too. Someone mentioned (or in the thread) keeps that row;
+    // someone whose dingwords matched gets a board comment row that still
+    // records the words. These aren't dingwords, so dingword mutes neither
+    // stop nor clear them; the profile setting stops them (see
+    // boardCommentAudience).
+    const audience = await boardCommentAudience(chatMessage);
+    audience?.users.forEach((userId) => {
+      const existing = usersToNotify.get(userId);
+      if (existing && (existing.mentioned || existing.dingwords.size === 0)) {
+        return;
+      }
+      reasonFor(userId).cardPuzzle = audience.cardPuzzle;
     });
 
-    await Promise.all(notificationPromises);
+    // Create notifications for each user who should be dinged by this message.
+    const thread = commentThreadOf(chatMessage);
+    const mentionedPuzzles = [
+      ...new Set(
+        chatMessage.content.children
+          .filter(nodeIsPuzzle)
+          .map((child) => child.puzzleId),
+      ),
+    ];
+    await Promise.all(
+      [...usersToNotify].map(
+        async ([userId, { mentioned, dingwords, cardPuzzle }]) => {
+          await ChatNotifications.insertAsync({
+            user: userId,
+            sender,
+            puzzle: chatMessage.puzzle,
+            hunt: chatMessage.hunt,
+            content: chatMessage.content,
+            timestamp: chatMessage.timestamp,
+            message: chatMessage._id,
+            // Recorded so the toast can offer to mute the words that dinged,
+            // and so a mute knows which rows it may clear
+            ...(dingwords.size > 0 ? { dingwords: [...dingwords] } : {}),
+            mentioned,
+            // The comment thread the message is in, or starts
+            ...(thread ? { thread } : {}),
+            // So the publication can send the linked puzzles' titles along
+            ...(mentionedPuzzles.length > 0 ? { mentionedPuzzles } : {}),
+            ...(cardPuzzle
+              ? { reason: "boardComment" as const, cardPuzzle }
+              : {}),
+          });
+        },
+      ),
+    );
   },
 };
 

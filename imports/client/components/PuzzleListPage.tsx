@@ -1,178 +1,75 @@
 import { Meteor } from "meteor/meteor";
-import { useSubscribe, useTracker } from "meteor/react-meteor-data";
-import { faCircle } from "@fortawesome/free-regular-svg-icons/faCircle";
-import { faClock } from "@fortawesome/free-regular-svg-icons/faClock";
-import { faEye } from "@fortawesome/free-regular-svg-icons/faEye";
-import { faEyeSlash } from "@fortawesome/free-regular-svg-icons/faEyeSlash";
-import { faFolderOpen } from "@fortawesome/free-regular-svg-icons/faFolderOpen";
+import { useTracker } from "meteor/react-meteor-data";
 import { faCaretDown } from "@fortawesome/free-solid-svg-icons/faCaretDown";
-import { faEraser } from "@fortawesome/free-solid-svg-icons/faEraser";
-import { faGlobe } from "@fortawesome/free-solid-svg-icons/faGlobe";
-import { faMapPin } from "@fortawesome/free-solid-svg-icons/faMapPin";
-import { faPencilAlt } from "@fortawesome/free-solid-svg-icons/faPencilAlt";
-import { faPlus } from "@fortawesome/free-solid-svg-icons/faPlus";
-import { faStar } from "@fortawesome/free-solid-svg-icons/faStar";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import {
-  type ComponentPropsWithRef,
-  type FC,
+  Fragment,
   useCallback,
+  useDeferredValue,
   useEffect,
-  useId,
   useMemo,
   useRef,
-  useState,
 } from "react";
 import Alert from "react-bootstrap/Alert";
 import Button from "react-bootstrap/Button";
-import ButtonToolbar from "react-bootstrap/ButtonToolbar";
-import type { FormControlProps } from "react-bootstrap/FormControl";
-import FormControl from "react-bootstrap/FormControl";
-import FormGroup from "react-bootstrap/FormGroup";
-import FormLabel from "react-bootstrap/FormLabel";
-import InputGroup from "react-bootstrap/InputGroup";
-import Overlay from "react-bootstrap/Overlay";
-import ToggleButton from "react-bootstrap/ToggleButton";
-import ToggleButtonGroup from "react-bootstrap/ToggleButtonGroup";
-import Tooltip from "react-bootstrap/Tooltip";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Trans, useTranslation } from "react-i18next";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 import styled, { css } from "styled-components";
+import {
+  buildPuzzleList,
+  type PuzzleListSection,
+} from "../../lib/buildPuzzleList";
 import isAdmin from "../../lib/isAdmin";
-import { sortedBy } from "../../lib/listUtils";
 import Bookmarks from "../../lib/models/Bookmarks";
 import Hunts from "../../lib/models/Hunts";
-import Peers from "../../lib/models/mediasoup/Peers";
 import type { PuzzleType } from "../../lib/models/Puzzles";
 import Puzzles from "../../lib/models/Puzzles";
 import Tags from "../../lib/models/Tags";
-import UserStatuses from "../../lib/models/UserStatuses";
 import { userMayWritePuzzlesForHunt } from "../../lib/permission_stubs";
-import presenceForHunt from "../../lib/publications/presenceForHunt";
 import puzzleActivityForHunt from "../../lib/publications/puzzleActivityForHunt";
-import puzzleFeedbacks from "../../lib/publications/puzzleFeedbacks";
+import puzzleInterestsForHunt from "../../lib/publications/puzzleInterestsForHunt";
 import puzzlesForPuzzleList from "../../lib/publications/puzzlesForPuzzleList";
-import statusesForHuntUsers from "../../lib/publications/statusesForHuntUsers";
-import {
-  filteredPuzzleGroups,
-  puzzleGroupsByRelevance,
-} from "../../lib/puzzle-sort-and-group";
-import { computeSolvedness } from "../../lib/solvedness";
-import createPuzzle from "../../methods/createPuzzle";
+import { findPuzzleForUrl } from "../../lib/puzzleUrl";
 import { useBreadcrumb } from "../hooks/breadcrumb";
 import {
-  useHuntPuzzleListCollapseGroups,
   useHuntPuzzleListDisplayMode,
   useHuntPuzzleListLockedDisplayMode,
   useHuntPuzzleListShowSolved,
-  useHuntPuzzleListShowSolvers,
+  useHuntPuzzleListShowViewers,
   useOperatorActionsHiddenForHunt,
 } from "../hooks/persisted-state";
-import useFocusRefOnFindHotkey from "../hooks/useFocusRefOnFindHotkey";
-import useSubscribeAvatars from "../hooks/useSubscribeAvatars";
-import useSubscribeDisplayNames from "../hooks/useSubscribeDisplayNames";
+import useIsOffsite from "../hooks/useIsOffsite";
+import usePuzzleListCollapse, {
+  type PuzzleListCollapse,
+} from "../hooks/usePuzzleListCollapse";
+import usePuzzleViewers from "../hooks/usePuzzleViewers";
+import useSearchString from "../hooks/useSearchString";
+import useTagSynonyms from "../hooks/useTagSynonyms";
 import useTypedSubscribe from "../hooks/useTypedSubscribe";
 import indexedDisplayNames from "../indexedDisplayNames";
-import { Subscribers } from "../subscribers";
+import { compilePuzzleMatcher } from "../search";
+import {
+  HuntHasWhiteboardContext,
+  useHuntHasWhiteboard,
+} from "./board/ShowOnBoardLink";
 import HuntNav from "./HuntNav";
-import { userStatusesToLastSeen } from "./HuntProfileListPage";
-import PuzzleList from "./PuzzleList";
-import type {
-  PuzzleModalFormHandle,
-  PuzzleModalFormSubmitPayload,
-} from "./PuzzleModalForm";
-import PuzzleModalForm from "./PuzzleModalForm";
-import RelatedPuzzleGroup, { PuzzleGroupDiv } from "./RelatedPuzzleGroup";
-import RelatedPuzzleList from "./RelatedPuzzleList";
+import PuzzleListControls from "./PuzzleListControls";
+import type { PuzzleModalFormHandle } from "./PuzzleModalForm";
+import PuzzleSection from "./PuzzleSection";
 import { mediaBreakpointDown } from "./styling/responsive";
-
-const ViewControls = styled.div<{ $canAdd?: boolean }>`
-  display: grid;
-  grid-template-columns: auto auto auto auto 1fr;
-  align-items: end;
-  gap: 1em;
-  margin-bottom: 1em;
-  ${(props) =>
-    props.$canAdd &&
-    mediaBreakpointDown(
-      "xs",
-      css`
-        grid-template-columns: 1fr 1fr;
-      `,
-    )}
-
-  @media (width < 360px) {
-    /* For very narrow viewports (like iPad Split View) */
-    grid-template-columns: 100%;
-  }
-
-  .btn {
-    /* Inputs and Button Toolbars are not quite the same height */
-    padding-top: 7px;
-    padding-bottom: 7px;
-  }
-`;
-
-const SearchFormGroup = styled(FormGroup)<{ $canAdd?: boolean }>`
-  grid-column: ${(props) => (props.$canAdd ? 1 : 4)} / -1;
-  ${mediaBreakpointDown(
-    "sm",
-    css`
-      grid-column: 1 / -1;
-    `,
-  )}
-`;
-
-const SearchFormLabel = styled(FormLabel)<{ $canAdd?: boolean }>`
-  display: ${(props) => (props.$canAdd ? "none" : "inline-block")};
-  ${mediaBreakpointDown(
-    "sm",
-    css`
-      display: none;
-    `,
-  )}
-`;
-
-const OperatorActionsFormGroup = styled(FormGroup)`
-  ${mediaBreakpointDown(
-    "xs",
-    css`
-      order: -1;
-    `,
-  )}
-`;
-
-const AddPuzzleFormGroup = styled(FormGroup)`
-  justify-self: end;
-  ${mediaBreakpointDown(
-    "xs",
-    css`
-      justify-self: auto;
-      order: -1;
-    `,
-  )}
-
-  @media (width < 360px) {
-    order: -2;
-  }
-`;
-
-const StyledToggleButtonGroup = styled(ToggleButtonGroup)`
-  @media (width < 360px) {
-    width: 100%;
-  }
-`;
-
-const StyledButton: FC<ComponentPropsWithRef<typeof Button>> = styled(Button)`
-  @media (width < 360px) {
-    width: 100%;
-  }
-`;
+import { TAG_KIND_ICONS } from "./tagKindIcons";
 
 const PuzzleListToolbar = styled.div`
   display: flex;
+  flex-wrap: wrap;
+  gap: 0.5em;
   justify-content: space-between;
   align-items: baseline;
   margin-bottom: 0.5em;
+`;
+
+const ListHeading = styled.h5`
+  margin-top: 1em;
 `;
 
 const HuntNavWrapper = styled.div`
@@ -187,41 +84,28 @@ const HuntNavWrapper = styled.div`
   )}
 `;
 
-const ONE_PUZZLE_TOOLTIP_ARROW_MAX = 120;
-
-const StyledTooltip = styled(Tooltip)<{ $cursorOffset: number }>`
-  & .tooltip-arrow {
-    position: absolute !important;
-    transform: none !important;
-    left: ${(props) => props.$cursorOffset}px !important;
-    max-width: calc(100% - 10px);
-  }
-`;
-
-const getTextWidth = (text: string, font: string) => {
-  const canvas = document.createElement("canvas");
-  const context = canvas.getContext("2d");
-  if (context) {
-    context.font = font;
-    return context.measureText(text).width;
-  }
-  return 0;
-};
+const anyCollapsed = (
+  sections: PuzzleListSection[],
+  collapse: PuzzleListCollapse,
+): boolean =>
+  sections.some(
+    (section) =>
+      collapse.isCollapsed(section.key) ||
+      anyCollapsed(section.subsections, collapse),
+  );
 
 const PuzzleListView = ({
   huntId,
-  canAdd,
   canUpdate,
-  loading,
+  showDeleted,
 }: {
   huntId: string;
-  canAdd: boolean;
   canUpdate: boolean;
-  loading: boolean;
+  // Global admins get a group of the hunt's deleted puzzles
+  showDeleted: boolean;
 }) => {
-  const hunt = Hunts.findOne(huntId);
   const allPuzzles = useTracker(
-    () => Puzzles.find({ hunt: huntId }).fetch(),
+    () => Puzzles.find({ hunt: huntId, kind: { $ne: "whiteboard" } }).fetch(),
     [huntId],
   );
   const allTags = useTracker(
@@ -234,964 +118,306 @@ const PuzzleListView = ({
       .map((b) => b.puzzle);
     return new Set(bookmarks);
   }, [huntId]);
-
-  const deletedPuzzles = useTracker(
-    () =>
-      !isAdmin || loading
-        ? undefined
-        : Puzzles.findDeleted({ hunt: huntId }).fetch(),
-    [huntId, loading],
-  );
-
-  const [searchParams, setSearchParams] = useSearchParams();
-  const searchString = searchParams.get("q") ?? "";
-  const addModalRef = useRef<PuzzleModalFormHandle>(null);
-  const searchBarRef = useRef<HTMLInputElement>(null);
-  const [isSearchFocused, setIsSearchFocused] = useState<boolean>(false);
-  const handleSearchFocus = useCallback(() => setIsSearchFocused(true), []);
-  const handleSearchBlur = useCallback(() => setIsSearchFocused(false), []);
-  const [displayMode, setDisplayMode] = useHuntPuzzleListDisplayMode(huntId);
-  const [showSolved, setShowSolved] = useHuntPuzzleListShowSolved(huntId);
-  const [lockedDisplayMode, setLockedDisplayMode] =
-    useHuntPuzzleListLockedDisplayMode(huntId);
-  const [showSolvers, setShowSolvers] = useHuntPuzzleListShowSolvers(huntId);
-  const [huntPuzzleListCollapseGroups, setHuntPuzzleListCollapseGroups] =
-    useHuntPuzzleListCollapseGroups(huntId);
-  const [cursorOffset, setCursorOffset] = useState<number>(10);
-
-  const expandAllGroups = useCallback(() => {
-    setHuntPuzzleListCollapseGroups({});
-  }, [setHuntPuzzleListCollapseGroups]);
-  const canExpandAllGroups =
-    displayMode === "group" &&
-    Object.values(huntPuzzleListCollapseGroups).some((collapsed) => collapsed);
-
-  const updateCursorPosition = useCallback(() => {
-    const input = searchBarRef.current;
-    if (!input) return;
-
-    const selectionStart = input.selectionStart || 0;
-    const text = input.value.substring(0, selectionStart);
-
-    // Get the computed font style to ensure accurate measurement
-    const computedStyle = window.getComputedStyle(input);
-    const font = `${computedStyle.fontWeight} ${computedStyle.fontSize} ${computedStyle.fontFamily}`;
-    const paddingLeft = parseFloat(computedStyle.paddingLeft) || 0;
-
-    // Measure text and add padding
-    const textWidth = getTextWidth(text, font);
-
-    // We add paddingLeft to align with where the text actually starts.
-    // We clamp it slightly so the arrow doesn't look weird at the very start (0px).
-    setCursorOffset(Math.max(6, textWidth + paddingLeft));
-  }, []);
-
-  const arrowOffsetForTooltip = Math.min(
-    ONE_PUZZLE_TOOLTIP_ARROW_MAX,
-    cursorOffset,
+  const allowUnlockablePuzzles = useTracker(
+    () => Hunts.findOne(huntId)?.allowUnlockablePuzzles ?? false,
+    [huntId],
   );
 
   const [operatorActionsHidden, setOperatorActionsHidden] =
     useOperatorActionsHiddenForHunt(huntId);
-  const setOperatorActionsHiddenString = useCallback(
-    (value: string) => {
-      setOperatorActionsHidden(value === "hide");
-    },
-    [setOperatorActionsHidden],
+
+  const deletedPuzzles = useTracker(
+    () =>
+      !showDeleted || operatorActionsHidden
+        ? undefined
+        : Puzzles.findDeleted({ hunt: huntId }).fetch(),
+    [showDeleted, huntId, operatorActionsHidden],
   );
 
-  useFocusRefOnFindHotkey(searchBarRef);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchString, setSearchString] = useSearchString();
+  const deferredSearchString = useDeferredValue(searchString);
+  const addModalRef = useRef<PuzzleModalFormHandle>(null);
+  const [displayMode, setDisplayMode] = useHuntPuzzleListDisplayMode(huntId);
+  const [showSolved, setShowSolved] = useHuntPuzzleListShowSolved(huntId);
+  const [lockedDisplayMode, setLockedDisplayMode] =
+    useHuntPuzzleListLockedDisplayMode(huntId);
+  const [viewersShown, setViewersShown] = useHuntPuzzleListShowViewers(huntId);
+  const collapse = usePuzzleListCollapse(huntId, deferredSearchString !== "");
+  // Puzzles that need someone on site sink for remote hunters
+  const isOffsite = useIsOffsite();
+  const tagSynonyms = useTagSynonyms();
 
-  const onAdd = useCallback(
-    (
-      state: PuzzleModalFormSubmitPayload,
-      callback: (error?: Error) => void,
-    ) => {
-      const { docType, ...rest } = state;
-      if (!docType) {
-        callback(new Error("No docType provided"));
-        return;
-      }
-
-      function onAddComplete(error?: Error) {
-        if (!error && addModalRef.current) {
-          addModalRef.current.reset();
-        }
-        callback(error);
-      }
-
-      createPuzzle.call({ docType, ...rest }, onAddComplete);
-    },
-    [],
+  // Who is on each puzzle, while the column is shown. The puzzle rows read
+  // the users themselves from the display name and avatar subscriptions this
+  // makes.
+  const viewersByPuzzle = usePuzzleViewers(huntId, viewersShown);
+  const displayNames = useTracker(
+    () => (viewersShown ? indexedDisplayNames() : new Map<string, string>()),
+    [viewersShown],
   );
-
-  const setSearchString = useCallback(
-    (val: string) => {
-      const u = new URLSearchParams(searchParams);
-      if (val) {
-        u.set("q", val);
-      } else {
-        u.delete("q");
-      }
-
-      setSearchParams(u);
-    },
-    [searchParams, setSearchParams],
-  );
-
-  const onSearchStringChange: NonNullable<FormControlProps["onChange"]> =
-    useCallback(
-      (e) => {
-        setSearchString(e.currentTarget.value);
-        updateCursorPosition();
-      },
-      [setSearchString, updateCursorPosition],
-    );
-  const subscribersLoading = useSubscribe("subscribers.fetchAll", huntId);
-  const callMembersLoading = useSubscribe("mediasoup:metadataAll", huntId);
-
-  const displayNamesLoading = useSubscribeDisplayNames(huntId);
-  const avatarsLoading = useSubscribeAvatars(huntId);
-
-  const subscriptionsLoading =
-    subscribersLoading() ||
-    callMembersLoading() ||
-    displayNamesLoading() ||
-    avatarsLoading();
-
-  const statusArgs = useMemo(() => ({ huntId }), [huntId]);
-  const statusesSubscribe = useTypedSubscribe(statusesForHuntUsers, statusArgs); // also the statuses for users
-
-  const statusesLoading = statusesSubscribe();
-  const displayNames = useTracker(() => indexedDisplayNames(), []);
-
-  const puzzleUsers: Record<string, string[]> = useTracker(() => {
-    if (subscriptionsLoading || statusesLoading) {
-      return {};
+  // Lets the filter box find puzzles by who is on them
+  const viewerNames = useMemo(() => {
+    if (!viewersByPuzzle) {
+      return undefined;
     }
-    const puzzleUserStatuses = userStatusesToLastSeen(
-      UserStatuses.find({ hunt: huntId }).fetch(),
-    );
-    const mappedUsers = Object.entries(puzzleUserStatuses).reduce((acc, k) => {
-      const [userId, statusInfo] = k;
-      const puzzleId = statusInfo.puzzleStatus.puzzle;
-      if (!puzzleId) {
-        return acc;
+    return (puzzle: PuzzleType) => {
+      const viewers = viewersByPuzzle[puzzle._id];
+      if (!viewers) {
+        return [];
       }
-      if (!acc[puzzleId]) {
-        acc[puzzleId] = [userId];
-      } else {
-        acc[puzzleId].push(userId);
-      }
-      return acc;
-    }, {});
-
-    return mappedUsers;
-  }, [subscriptionsLoading, statusesLoading, huntId]);
-
-  const puzzleSubscribers = useTracker(() => {
-    if (subscriptionsLoading) {
-      return {
-        none: { activeViewers: [], passiveViewers: [], rtcViewers: [] },
-      };
-    }
-
-    const nextPuzzleSubs: Record<
-      string,
-      {
-        activeViewers: string[];
-        passiveViewers: string[];
-        rtcViewers: string[];
-      }
-    > = {};
-    const FIVE_MINUTES_MS = 5 * 60 * 1000;
-    const now = Date.now();
-
-    const ensurePuzzle = (pid: string) => {
-      if (!Object.hasOwn(nextPuzzleSubs, pid)) {
-        nextPuzzleSubs[pid] = {
-          activeViewers: [],
-          passiveViewers: [],
-          rtcViewers: [],
-        };
-      }
+      return [
+        ...viewers.rtcViewers,
+        ...viewers.activeViewers,
+        ...viewers.passiveViewers,
+      ].flatMap((userId) => displayNames.get(userId) ?? []);
     };
+  }, [viewersByPuzzle, displayNames]);
 
-    // Process RTC Viewers
-    Peers.find({}).forEach((p) => {
-      ensurePuzzle(p.call);
-      if (!nextPuzzleSubs[p.call].rtcViewers.includes(p.createdBy)) {
-        nextPuzzleSubs[p.call].rtcViewers.push(p.createdBy);
-      }
-    });
+  const matchesSearch = useMemo(() => {
+    const searchKeys = deferredSearchString
+      .split(" ")
+      .filter((key) => key.length > 0);
+    return searchKeys.length > 0
+      ? compilePuzzleMatcher(allTags, searchKeys, viewerNames, tagSynonyms)
+      : undefined;
+  }, [deferredSearchString, allTags, viewerNames, tagSynonyms]);
 
-    interface Candidate {
-      puzzleId: string;
-      updatedAt: number;
-      visible: boolean;
-      isInteraction: boolean;
-    }
-    const candidatesByUser: Record<string, Candidate[]> = {};
+  // The locked filter only applies in hunts that allow locked puzzles
+  const lockedFilter = allowUnlockablePuzzles ? lockedDisplayMode : "all";
 
-    const addCandidate = (uid: string, c: Candidate) => {
-      if (!candidatesByUser[uid]) candidatesByUser[uid] = [];
-      candidatesByUser[uid].push(c);
-    };
-
-    // Gather Subscribers
-    Subscribers.find({ name: { $regex: /^puzzle:/ } }).forEach((s) => {
-      // Logic for checking visibility (string or boolean)
-      const isVisible = s.visible === "visible" || s.visible === true;
-
-      addCandidate(s.user, {
-        puzzleId: s.name.replace(/^puzzle:/, ""),
-        updatedAt: s.updatedAt ? new Date(s.updatedAt).getTime() : 0,
-        visible: isVisible,
-        isInteraction: false,
-      });
-    });
-
-    // Gather UserStatuses
-    UserStatuses.find({ hunt: huntId, puzzle: { $exists: true } }).forEach(
-      (s) => {
-        addCandidate(s.user, {
-          puzzleId: s.puzzle!,
-          updatedAt: s.updatedAt ? new Date(s.updatedAt).getTime() : 0,
-          visible: false,
-          isInteraction: true,
-        });
-      },
-    );
-
-    // Determine Best Location & Sort
-    Object.entries(candidatesByUser).forEach(([uid, locations]) => {
-      let bestLocations: Candidate[] = [];
-      const visible = locations.filter((l) => l.visible);
-
-      if (visible.length > 0) {
-        bestLocations = visible;
-      } else {
-        const recent = locations.filter(
-          (l) => now - l.updatedAt < FIVE_MINUTES_MS,
-        );
-
-        if (recent.length > 0) {
-          recent.sort((a, b) => {
-            // If one is an interaction and the other isn't, prefer the interaction
-            if (a.isInteraction !== b.isInteraction) {
-              return a.isInteraction ? -1 : 1;
-            }
-            // Otherwise, sort by recency (newest first)
-            return b.updatedAt - a.updatedAt;
-          });
-
-          bestLocations = [recent[0]];
-        }
-      }
-
-      bestLocations.forEach((loc) => {
-        ensurePuzzle(loc.puzzleId);
-        const pData = nextPuzzleSubs[loc.puzzleId];
-
-        if (pData.rtcViewers.includes(uid)) return;
-
-        if (loc.visible) {
-          if (!pData.activeViewers.includes(uid)) pData.activeViewers.push(uid);
-        } else {
-          if (!pData.passiveViewers.includes(uid))
-            pData.passiveViewers.push(uid);
-        }
-      });
-    });
-
-    return nextPuzzleSubs;
-  }, [subscriptionsLoading, huntId]);
-
-  // Automatically focus the search bar whenever the search string changes
-  // (e.g., when a tag is clicked)
-  // biome-ignore lint/correctness/useExhaustiveDependencies: We want this to trigger every time searchString changes, but we don't care about the change
-  useEffect(() => {
-    if (
-      searchBarRef.current &&
-      document.activeElement !== searchBarRef.current
-    ) {
-      searchBarRef.current.focus();
-    }
-  }, [searchString]);
-
-  const compileMatcher = useCallback(
-    (searchKeys: string[]): ((p: PuzzleType) => boolean) => {
-      const tagNames: Record<string, string> = {};
-      allTags.forEach((t) => {
-        tagNames[t._id] = t.name.toLowerCase();
-      });
-      const lowerSearchKeys = searchKeys.map((key) => key.toLowerCase());
-      return function (puzzle) {
-        const titleWords = puzzle.title.toLowerCase().split(" ");
-        return lowerSearchKeys.every((key) => {
-          // Every key should match at least one of the following:
-          // * prefix of word in title
-          // * substring of any answer
-          // * substring of any tag
-          if (titleWords.some((word) => word.startsWith(key))) {
-            return true;
-          }
-
-          if (
-            puzzle.answers.some((answer) => {
-              return answer.toLowerCase().includes(key);
-            })
-          ) {
-            return true;
-          }
-
-          const tagMatch = puzzle.tags.some((tagId) => {
-            const tagName = tagNames[tagId];
-            return tagName?.includes(key);
-          });
-
-          if (tagMatch) {
-            return true;
-          }
-          if (showSolvers === "viewers") {
-            const matchingViewers =
-              puzzle._id in puzzleSubscribers
-                ? puzzleSubscribers[puzzle._id].activeViewers.some((userId) => {
-                    const user = tagNames[userId] || displayNames.get(userId);
-                    return user?.toLowerCase().includes(key);
-                  }) ||
-                  puzzleSubscribers[puzzle._id].passiveViewers.some(
-                    (userId) => {
-                      const user = tagNames[userId] || displayNames.get(userId);
-                      return user?.toLowerCase().includes(key);
-                    },
-                  ) ||
-                  puzzleSubscribers[puzzle._id].rtcViewers.some((userId) => {
-                    const user = tagNames[userId] || displayNames.get(userId);
-                    return user?.toLowerCase().includes(key);
-                  })
-                : false;
-            if (matchingViewers) {
-              return matchingViewers;
-            }
-          }
-          if (showSolvers !== "hide") {
-            const matchingCallers =
-              puzzle._id in puzzleSubscribers
-                ? puzzleSubscribers[puzzle._id].rtcViewers.some((userId) => {
-                    const user = tagNames[userId] || displayNames.get(userId);
-                    return user?.toLowerCase().includes(key);
-                  })
-                : false;
-            if (matchingCallers) {
-              return matchingCallers;
-            }
-          }
-
-          return false;
-        });
-      };
-    },
-    [allTags, puzzleSubscribers, showSolvers, displayNames],
-  );
-
-  const puzzlesMatchingSearchString = useCallback(
-    (puzzles: PuzzleType[]): PuzzleType[] => {
-      const searchKeys = searchString.split(" ");
-      if (searchKeys.length === 1 && searchKeys[0] === "") {
-        // No search query, so no need to do fancy search computation
-        return puzzles;
-      } else {
-        const searchKeysWithEmptyKeysRemoved = searchKeys.filter((key) => {
-          return key.length > 0;
-        });
-        const isInteresting = compileMatcher(searchKeysWithEmptyKeysRemoved);
-        return puzzles.filter(isInteresting);
-      }
-    },
-    [searchString, compileMatcher],
-  );
-
-  const puzzlesMatchingSolvedFilter = useCallback(
-    (puzzles: PuzzleType[]): PuzzleType[] => {
-      if (showSolved) {
-        return puzzles;
-      } else {
-        return puzzles.filter((puzzle) => {
-          // Items with no expected answer are always shown, since they're
-          // generally pinned administrivia.
-          const solvedness = computeSolvedness(puzzle);
-          return solvedness !== "solved";
-        });
-      }
-    },
-    [showSolved],
-  );
-
-  const puzzlesMatchingLockedFilter = useCallback(
-    (puzzles: PuzzleType[]): PuzzleType[] => {
-      if (!hunt.allowUnlockablePuzzles) {
-        return puzzles;
-      }
-      switch (lockedDisplayMode) {
-        case "all":
-          return puzzles;
-        case "unlocked":
-          return puzzles.filter((puzzle) => !puzzle.locked);
-        case "locked":
-          return puzzles.filter((puzzle) => puzzle.locked);
-        default:
-          return puzzles;
-      }
-    },
-    [lockedDisplayMode, hunt.allowUnlockablePuzzles],
-  );
-
-  const matchingSearch = puzzlesMatchingSearchString(allPuzzles);
-  const matchingSearchAndSolved = puzzlesMatchingSolvedFilter(matchingSearch);
-  const matchingSearchAndSolvedAndLocked = puzzlesMatchingLockedFilter(
-    matchingSearchAndSolved,
-  );
-  // Normally, we'll just show matchingSearchAndSolvedAndLocked, but if that produces
-  // no results, and there *is* a solved or locked puzzle that is not being displayed due
-  // to the filters, then show that and a note that we're showing everything
-  // because no other puzzles matched.
-  const overConstrained =
-    matchingSearch.length > 0 && matchingSearchAndSolvedAndLocked.length === 0;
-  const retainedPuzzles = overConstrained
-    ? matchingSearch
-    : matchingSearchAndSolvedAndLocked;
-
-  const clearSearch = useCallback(() => {
-    setSearchString("");
-  }, [setSearchString]);
-
-  const setShowSolvedString = useCallback(
-    (value: string) => {
-      setShowSolved(value === "show");
-    },
-    [setShowSolved],
-  );
-
-  const setShowLockedString = useCallback(
-    (value: "all" | "unlocked" | "locked") => {
-      setLockedDisplayMode(value);
-    },
-    [setLockedDisplayMode],
-  );
-
-  const setShowSolversString = useCallback(
-    (value: "hide" | "viewing") => {
-      setShowSolvers(value);
-    },
-    [setShowSolvers],
-  );
-
-  const showAddModal = useCallback(() => {
-    if (addModalRef.current) {
-      addModalRef.current.show();
-      addModalRef.current.populateForm({
-        title: "",
-        url: "",
-        tagIds: [],
-      });
-    }
-  }, []);
-
-  const showAddModalWithTags = useCallback((initialTags: string[]) => {
-    if (addModalRef.current) {
-      addModalRef.current.show();
-      addModalRef.current.populateForm({
-        title: "",
-        url: "",
-        tagIds: initialTags,
-      });
-    }
-  }, []);
-
-  const navigate = useNavigate();
-
-  const bookmarkTitle = searchParams.get("title") ?? "";
-  const bookmarkURL = searchParams.get("url") ?? "";
-
-  useEffect(() => {
-    if (bookmarkURL) {
-      const existingPuzzle = Puzzles.findOne({
-        url: { $regex: `^${bookmarkURL}` },
-      });
-      if (existingPuzzle) {
-        navigate(`./${existingPuzzle._id}`);
-      } else if (addModalRef) {
-        addModalRef.current?.show();
-        addModalRef.current?.populateForm({
-          title: bookmarkTitle,
-          url: bookmarkURL,
-          tagIds: null,
-        });
-        setSearchParams((prev: URLSearchParams) => {
-          prev.delete("url");
-          prev.delete("title");
-          return prev;
-        });
-      }
-    }
-  }, [bookmarkTitle, bookmarkURL, navigate, setSearchParams]);
-
-  const renderList = useCallback(
-    (
-      retainedPuzzles: PuzzleType[],
-      retainedDeletedPuzzles: PuzzleType[] | undefined,
-      overConstrained: boolean,
-      allPuzzlesCount: number,
-      listTitle: string,
-    ) => {
-      const maybeMatchWarning = overConstrained && (
-        <Alert variant="info">
-          No matches found in unsolved/unlocked puzzles; showing matches from
-          all puzzles
-        </Alert>
-      );
-      const retainedIds = new Set(retainedPuzzles.map((puzzle) => puzzle._id));
-      const filterMessage = `Showing ${retainedPuzzles.length} of ${allPuzzlesCount} rows`;
-
-      const bookmarkedPuzzles = retainedPuzzles.filter((puzzle) =>
-        bookmarked.has(puzzle._id),
-      );
-
-      let listComponent;
-      let listControls;
-      // biome-ignore lint/style/useDefaultSwitchClause: migration from eslint
-      switch (displayMode) {
-        case "group": {
-          // We group and sort first, and only filter afterward, to avoid losing the
-          // relative group structure as a result of removing some puzzles from
-          // consideration.
-          const unfilteredGroups = puzzleGroupsByRelevance(allPuzzles, allTags);
-          const puzzleGroups = filteredPuzzleGroups(
-            unfilteredGroups,
-            retainedIds,
-          );
-          listComponent = puzzleGroups.map((g) => {
-            const suppressedTagIds = [];
-            if (g.sharedTag) {
-              suppressedTagIds.push(g.sharedTag._id);
-            }
-            return (
-              <RelatedPuzzleGroup
-                key={g.sharedTag ? g.sharedTag._id : "ungrouped"}
-                huntId={huntId}
-                group={g}
-                noSharedTagLabel="(no group specified)"
-                bookmarked={bookmarked}
-                allTags={allTags}
-                includeCount={false}
-                canUpdate={canUpdate}
-                suppressedTagIds={suppressedTagIds}
-                trackPersistentExpand={searchString === ""}
-                showSolvers={showSolvers}
-                subscribers={puzzleSubscribers}
-                puzzleUsers={puzzleUsers}
-                addPuzzleCallback={showAddModalWithTags}
-              />
-            );
-          });
-          listControls = (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={!canExpandAllGroups}
-              onClick={expandAllGroups}
-            >
-              <FontAwesomeIcon icon={faCaretDown} /> Expand all
-            </Button>
-          );
-          break;
-        }
-        case "unlock": {
-          const puzzlesByUnlock = sortedBy(allPuzzles, (p) => {
-            return p.createdAt;
-          });
-          const retainedPuzzlesByUnlock = puzzlesByUnlock.filter((p) =>
-            retainedIds.has(p._id),
-          );
-          listComponent = (
-            <PuzzleList
-              puzzles={retainedPuzzlesByUnlock}
-              bookmarked={bookmarked}
-              allTags={allTags}
-              canUpdate={canUpdate}
-              showSolvers={showSolvers}
-              subscribers={puzzleSubscribers}
-              puzzleUsers={puzzleUsers}
-            />
-          );
-          listControls = null;
-          break;
-        }
-      }
-
-      return (
-        <div>
-          {maybeMatchWarning}
-          <PuzzleListToolbar>
-            <div>{listControls}</div>
-            <div>{filterMessage}</div>
-            <div>
-              <FontAwesomeIcon icon={faFolderOpen} key="legend-group" /> =
-              group; <FontAwesomeIcon icon={faStar} key="legend-meta" /> = meta
-              for; <FontAwesomeIcon icon={faMapPin} key="legend-where" /> =
-              where
-            </div>
-          </PuzzleListToolbar>
-          {bookmarkedPuzzles.length > 0 && (
-            <PuzzleGroupDiv>
-              <h5>Bookmarked</h5>
-              <RelatedPuzzleList
-                key="bookmarked"
-                relatedPuzzles={bookmarkedPuzzles}
-                sharedTag={undefined}
-                bookmarked={bookmarked}
-                allTags={allTags}
-                canUpdate={canUpdate}
-                suppressedTagIds={[]}
-                showSolvers={showSolvers}
-                subscribers={puzzleSubscribers}
-                puzzleUsers={puzzleUsers}
-              />
-              <h5>{listTitle}</h5>
-            </PuzzleGroupDiv>
-          )}
-          {listComponent}
-          {retainedDeletedPuzzles && retainedDeletedPuzzles.length > 0 && (
-            <RelatedPuzzleGroup
-              key="deleted"
-              huntId={huntId}
-              group={{ puzzles: retainedDeletedPuzzles, subgroups: [] }}
-              noSharedTagLabel="Deleted puzzles (operator only)"
-              bookmarked={bookmarked}
-              allTags={allTags}
-              includeCount={false}
-              canUpdate={canUpdate}
-              suppressedTagIds={[]}
-              trackPersistentExpand={searchString !== ""}
-              subscribers={puzzleSubscribers}
-              showSolvers={showSolvers}
-              puzzleUsers={puzzleUsers}
-              addPuzzleCallback={showAddModalWithTags}
-            />
-          )}
-        </div>
-      );
-    },
+  const list = useMemo(
+    () =>
+      buildPuzzleList({
+        puzzles: allPuzzles,
+        deletedPuzzles,
+        tags: allTags,
+        bookmarked,
+        matchesSearch,
+        displayMode,
+        showSolved,
+        lockedDisplayMode: lockedFilter,
+        isOffsite,
+        synonyms: tagSynonyms,
+      }),
     [
-      displayMode,
-      bookmarked,
       allPuzzles,
+      deletedPuzzles,
       allTags,
-      canUpdate,
-      showSolvers,
-      puzzleSubscribers,
-      puzzleUsers,
-      huntId,
-      showAddModalWithTags,
-      canExpandAllGroups,
-      expandAllGroups,
-      searchString,
+      bookmarked,
+      matchesSearch,
+      displayMode,
+      showSolved,
+      lockedFilter,
+      isOffsite,
+      tagSynonyms,
     ],
   );
 
-  const idPrefix = useId();
+  const canExpandAllGroups =
+    displayMode === "group" && anyCollapsed(list.sections, collapse);
 
-  const addPuzzleContent = canAdd && (
-    <>
-      <PuzzleModalForm
-        huntId={huntId}
-        tags={allTags}
-        ref={addModalRef}
-        onSubmit={onAdd}
-      />
-      <OperatorActionsFormGroup>
-        <FormLabel>View</FormLabel>
-        <ButtonToolbar>
-          <StyledToggleButtonGroup
-            type="radio"
-            name="operator-actions"
-            defaultValue="show"
-            value={operatorActionsHidden ? "hide" : "show"}
-            onChange={setOperatorActionsHiddenString}
-          >
-            <ToggleButton
-              id={`${idPrefix}-operator-actions-hide-button`}
-              variant="outline-info"
-              value="hide"
-            >
-              <FontAwesomeIcon icon={faPencilAlt} key="view-solver" /> Solver
-            </ToggleButton>
-            <ToggleButton
-              id={`${idPrefix}-operator-actions-show-button`}
-              variant="outline-info"
-              value="show"
-            >
-              <FontAwesomeIcon icon={faStar} key="view-operator" /> Deputy
-            </ToggleButton>
-          </StyledToggleButtonGroup>
-        </ButtonToolbar>
-      </OperatorActionsFormGroup>
-      <AddPuzzleFormGroup>
-        <StyledButton variant="primary" onClick={showAddModal}>
-          <FontAwesomeIcon icon={faPlus} key="add-a-puzzle" /> Add a puzzle
-        </StyledButton>
-      </AddPuzzleFormGroup>
-    </>
-  );
-
-  const filterText = useTracker(() => {
-    return showSolvers !== "hide"
-      ? "Filter by title, answer, tag, or solver"
-      : "Filter by title, answer, or tag";
-  }, [showSolvers]);
-
-  const onSubmitSearch: NonNullable<FormControlProps["onKeyDown"]> =
-    useCallback(
-      (e: React.KeyboardEvent<HTMLInputElement>) => {
-        if (e.key === "Enter") {
-          const huntId = retainedPuzzles[0]?.hunt;
-          const puzzleId = retainedPuzzles[0]?._id;
-          if (huntId && puzzleId && retainedPuzzles.length === 1) {
-            return navigate(`/hunts/${huntId}/puzzles/${puzzleId}`);
-          }
-        }
-      },
-      [navigate, retainedPuzzles],
-    );
-  const retainedDeletedPuzzles =
-    deletedPuzzles && puzzlesMatchingSearchString(deletedPuzzles);
-
-  const listTitle = useTracker(() => {
-    let listTitle = "All puzzles";
-    if (searchString.trim().length > 0) {
-      listTitle = "Search results";
-    } else if (!showSolved) {
-      listTitle = "Unsolved puzzles";
+  const showAddModalWithTags = useCallback((tagIds: string[]) => {
+    if (addModalRef.current) {
+      addModalRef.current.show({ tagIds });
     }
-    return listTitle;
-  }, [searchString, showSolved]);
+  }, []);
+  const addPuzzleCallback =
+    canUpdate && !operatorActionsHidden ? showAddModalWithTags : undefined;
+
+  const navigate = useNavigate();
+
+  // The bookmarklet on the More page opens this page with the title and URL
+  // of the hunt page it was clicked on: go to the puzzle if it's already
+  // known, otherwise offer to add it.
+  const bookmarkletUrl = searchParams.get("url");
+  const bookmarkletTitle = searchParams.get("title");
+  // Read through a ref so that only a new bookmarklet visit runs the effect,
+  // not every change to the puzzles
+  const allPuzzlesRef = useRef(allPuzzles);
+  useEffect(() => {
+    allPuzzlesRef.current = allPuzzles;
+  }, [allPuzzles]);
+  useEffect(() => {
+    if (!bookmarkletUrl) {
+      return;
+    }
+    const existing = findPuzzleForUrl(allPuzzlesRef.current, bookmarkletUrl);
+    if (existing) {
+      void navigate(`/hunts/${huntId}/puzzles/${existing._id}`, {
+        replace: true,
+      });
+      return;
+    }
+    // Only operators have the add form; for anyone else the list just loads
+    if (addModalRef.current) {
+      addModalRef.current.reset();
+      addModalRef.current.show({
+        title: bookmarkletTitle ?? "",
+        url: bookmarkletUrl,
+      });
+    }
+    setSearchParams(
+      (prev) => {
+        const u = new URLSearchParams(prev);
+        u.delete("url");
+        u.delete("title");
+        return u;
+      },
+      { replace: true },
+    );
+  }, [bookmarkletTitle, bookmarkletUrl, huntId, navigate, setSearchParams]);
+
+  const { t } = useTranslation();
+
+  let listTitle;
+  if (deferredSearchString.trim() !== "") {
+    listTitle = t("puzzleList.searchResults", "Search results");
+  } else if (showSolved) {
+    listTitle = t("puzzleList.allPuzzles", "All puzzles");
+  } else {
+    listTitle = t("puzzleList.unsolvedPuzzles", "Unsolved puzzles");
+  }
 
   return (
     <div>
-      <ViewControls $canAdd={canAdd}>
-        <FormGroup>
-          <FormLabel>Sort by</FormLabel>
-          <ButtonToolbar>
-            <StyledToggleButtonGroup
-              type="radio"
-              name="puzzle-view"
-              defaultValue="group"
-              value={displayMode}
-              onChange={setDisplayMode}
-            >
-              <ToggleButton
-                id={`${idPrefix}-view-group-button`}
-                variant="outline-info"
-                value="group"
-              >
-                <FontAwesomeIcon icon={faFolderOpen} key="sort-group" /> Group
-              </ToggleButton>
-              <ToggleButton
-                id={`${idPrefix}-view-unlock-button`}
-                variant="outline-info"
-                value="unlock"
-              >
-                <FontAwesomeIcon icon={faClock} key="sort-when-added" /> When
-                added
-              </ToggleButton>
-            </StyledToggleButtonGroup>
-          </ButtonToolbar>
-        </FormGroup>
-        <FormGroup>
-          <FormLabel>Puzzles</FormLabel>
-          <ButtonToolbar>
-            <StyledToggleButtonGroup
-              type="radio"
-              name="show-solved"
-              defaultValue="show"
-              value={showSolved ? "show" : "hide"}
-              onChange={setShowSolvedString}
-            >
-              <ToggleButton
-                id={`${idPrefix}-solved-hide-button`}
-                variant="outline-info"
-                value="hide"
-              >
-                <FontAwesomeIcon icon={faCircle} key="puzzles-unsolved" />{" "}
-                Unsolved
-              </ToggleButton>
-              <ToggleButton
-                id={`${idPrefix}-solved-show-button`}
-                variant="outline-info"
-                value="show"
-              >
-                <FontAwesomeIcon icon={faGlobe} key="puzzles-all" /> All
-              </ToggleButton>
-            </StyledToggleButtonGroup>
-          </ButtonToolbar>
-        </FormGroup>
-        {hunt.allowUnlockablePuzzles && (
-          <FormGroup>
-            <FormLabel>Locked</FormLabel>
-            <ButtonToolbar>
-              <StyledToggleButtonGroup
-                type="radio"
-                name="show-locked"
-                defaultValue="all"
-                value={lockedDisplayMode}
-                onChange={setShowLockedString}
-              >
-                <ToggleButton
-                  id={`${idPrefix}-locked-hide-button`}
-                  variant="outline-info"
-                  value="unlocked"
-                >
-                  Unlocked
-                </ToggleButton>
-                <ToggleButton
-                  id={`${idPrefix}-locked-only-button`}
-                  variant="outline-info"
-                  value="locked"
-                >
-                  Locked
-                </ToggleButton>
-                <ToggleButton
-                  id={`${idPrefix}-locked-show-button`}
-                  variant="outline-info"
-                  value="all"
-                >
-                  All
-                </ToggleButton>
-              </StyledToggleButtonGroup>
-            </ButtonToolbar>
-          </FormGroup>
+      <PuzzleListControls
+        huntId={huntId}
+        tags={allTags}
+        canUpdate={canUpdate}
+        addModalRef={addModalRef}
+        displayMode={displayMode}
+        onDisplayModeChange={setDisplayMode}
+        showSolved={showSolved}
+        onShowSolvedChange={setShowSolved}
+        allowUnlockablePuzzles={allowUnlockablePuzzles}
+        lockedDisplayMode={lockedDisplayMode}
+        onLockedDisplayModeChange={setLockedDisplayMode}
+        viewersShown={viewersShown}
+        onViewersShownChange={setViewersShown}
+        operatorActionsHidden={operatorActionsHidden}
+        onOperatorActionsHiddenChange={setOperatorActionsHidden}
+        searchString={searchString}
+        onSearchStringChange={setSearchString}
+        singleMatch={list.singleMatch}
+      />
+      <div>
+        {list.fellBackToSolved && (
+          <Alert variant="info">
+            {lockedFilter !== "all"
+              ? t(
+                  "puzzleList.maybeMatchWarningFiltered",
+                  "No matches found with the current filters; showing every matching puzzle",
+                )
+              : t(
+                  "puzzleList.maybeMatchWarning",
+                  "No matches found in unsolved puzzles; showing matches from solved puzzles",
+                )}
+          </Alert>
         )}
-        <FormGroup>
-          <FormLabel>Hunters</FormLabel>
-          <ButtonToolbar>
-            <StyledToggleButtonGroup
-              type="radio"
-              name="show-solvers"
-              defaultValue="hide"
-              value={showSolvers}
-              onChange={setShowSolversString}
-            >
-              <ToggleButton
-                id={`${idPrefix}-solvers-hide-button`}
-                variant="outline-info"
-                value="hide"
+        <PuzzleListToolbar>
+          <div>
+            {displayMode === "group" && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={!canExpandAllGroups}
+                onClick={collapse.expandAll}
               >
-                <FontAwesomeIcon icon={faEyeSlash} key="hunters-hide" /> Hide
-              </ToggleButton>
-              <ToggleButton
-                id={`${idPrefix}-solvers-show-button`}
-                variant="outline-info"
-                value="viewers"
-              >
-                <FontAwesomeIcon icon={faEye} key="hunters-show" /> Show
-              </ToggleButton>
-            </StyledToggleButtonGroup>
-          </ButtonToolbar>
-        </FormGroup>
-        {addPuzzleContent}
-        <SearchFormGroup
-          $canAdd={canAdd}
-          controlId={`${idPrefix}-puzzle-search`}
-        >
-          <SearchFormLabel $canAdd={canAdd}>Search</SearchFormLabel>
-          <InputGroup>
-            <FormControl
-              as="input"
-              type="text"
-              ref={searchBarRef}
-              placeholder={filterText}
-              value={searchString}
-              onClick={updateCursorPosition}
-              onKeyDown={onSubmitSearch}
-              onFocus={handleSearchFocus}
-              onBlur={handleSearchBlur}
-              onKeyUp={updateCursorPosition}
-              onChange={onSearchStringChange}
-            />
-            <Button variant="secondary" onClick={clearSearch}>
-              <FontAwesomeIcon icon={faEraser} content="erase-filter" />
-            </Button>
-          </InputGroup>
-          <Overlay
-            target={searchBarRef.current}
-            show={isSearchFocused && retainedPuzzles.length === 1}
-            placement="bottom-start"
-          >
-            {(props) => (
-              <StyledTooltip
-                id={`${idPrefix}-single-match-tooltip`}
-                $cursorOffset={arrowOffsetForTooltip}
-                {...props}
-              >
-                Press <kbd>Enter</kbd> to go to{" "}
-                <strong>{retainedPuzzles[0]?.title}</strong>
-              </StyledTooltip>
+                <FontAwesomeIcon icon={faCaretDown} />{" "}
+                {t("common.expandAll", "Expand all")}
+              </Button>
             )}
-          </Overlay>
-        </SearchFormGroup>
-      </ViewControls>
-      {renderList(
-        retainedPuzzles,
-        retainedDeletedPuzzles,
-        overConstrained,
-        allPuzzles.length,
-        listTitle,
-      )}
+          </div>
+          <div>
+            {t(
+              "puzzleList.filteredPuzzleCountMessage",
+              "Showing {{retainedCount}} of {{allPuzzlesCount}} items",
+              {
+                retainedCount: list.shownCount,
+                allPuzzlesCount: list.totalCount,
+              },
+            )}
+          </div>
+          <div>
+            <Trans
+              i18nKey="puzzleList.legend"
+              defaults="<group /> = group; <metaFor /> = meta for; <where /> = where"
+              t={t}
+              components={{
+                group: <FontAwesomeIcon icon={TAG_KIND_ICONS.group} />,
+                metaFor: <FontAwesomeIcon icon={TAG_KIND_ICONS.metaFor} />,
+                where: <FontAwesomeIcon icon={TAG_KIND_ICONS.location} />,
+              }}
+            />
+          </div>
+        </PuzzleListToolbar>
+        {list.sections.map((section) => (
+          <Fragment key={section.key}>
+            <PuzzleSection
+              section={section}
+              collapse={collapse}
+              bookmarked={bookmarked}
+              allTags={allTags}
+              canUpdate={canUpdate}
+              addPuzzleCallback={addPuzzleCallback}
+              showViewers={viewersShown}
+              viewers={viewersByPuzzle}
+            />
+            {section.kind === "bookmarked" && (
+              <ListHeading>{listTitle}</ListHeading>
+            )}
+          </Fragment>
+        ))}
+      </div>
     </div>
   );
 };
 
 const PuzzleListPage = () => {
   const huntId = useParams<"huntId">().huntId!;
+  const { t } = useTranslation();
 
-  useBreadcrumb({ title: "Puzzles", path: `/hunts/${huntId}/puzzles` });
+  useBreadcrumb({
+    title: t("puzzleList.breadcrumbTitle", "Puzzles"),
+    path: `/hunts/${huntId}/puzzles`,
+  });
 
   // Assertion is safe because hunt is already subscribed and checked by HuntApp
   const hunt = useTracker(() => Hunts.findOne(huntId)!, [huntId]);
-  const { canAdd, canUpdate } = useTracker(() => {
+  const { canUpdate, admin } = useTracker(() => {
     return {
-      canAdd: userMayWritePuzzlesForHunt(Meteor.user(), hunt),
       canUpdate: userMayWritePuzzlesForHunt(Meteor.user(), hunt),
+      admin: isAdmin(Meteor.user()),
     };
   }, [hunt]);
 
   const puzzlesLoading = useTypedSubscribe(puzzlesForPuzzleList, {
     huntId,
-    includeDeleted: isAdmin,
+    includeDeleted: admin,
   });
-
-  useTypedSubscribe(presenceForHunt, { huntId });
-
   const loading = puzzlesLoading();
 
-  // Don't bother including this in loading - it's ok if they trickle in
+  // Don't bother including these in loading - it's ok if they trickle in
   useTypedSubscribe(puzzleActivityForHunt, { huntId });
-  useTypedSubscribe(puzzleFeedbacks, { huntId });
+  useTypedSubscribe(puzzleInterestsForHunt, { huntId });
+  const huntHasWhiteboard = useHuntHasWhiteboard(huntId);
+
   return loading ? (
-    <span>loading...</span>
+    <span>{t("common.loading", "loading")}...</span>
   ) : (
     <div>
       <HuntNavWrapper>
         <HuntNav />
       </HuntNavWrapper>
 
-      <PuzzleListView
-        huntId={huntId}
-        canAdd={canAdd}
-        canUpdate={canUpdate}
-        loading={loading}
-      />
+      <HuntHasWhiteboardContext value={huntHasWhiteboard}>
+        <PuzzleListView
+          huntId={huntId}
+          canUpdate={canUpdate}
+          showDeleted={admin}
+        />
+      </HuntHasWhiteboardContext>
     </div>
   );
 };

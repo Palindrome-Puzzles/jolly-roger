@@ -1,23 +1,28 @@
 import { useMemo } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import styled, { useTheme } from "styled-components";
-import type { Theme } from "../theme";
 
 export interface ActivityItem {
-  _id?: string;
-  huntId?: string;
-  dayOfWeek: number;
-  hour: number;
+  dayOfWeek: number; // 0 (Sun) - 6 (Sat), UTC
+  hour: number; // 0 - 23, UTC
   count: number;
   type: string;
 }
 
-const StyledContainer = styled.div<{ theme: Theme }>`
+const CELL = 15;
+const GAP = 2;
+
+const StyledContainer = styled.div`
   font-size: 12px;
   color: ${({ theme }) => theme.colors.secondary};
   padding: 16px;
-  width: calc(24 * (15px + 2px) + 82px);
+  width: calc(24 * (${CELL}px + ${GAP}px) + 82px);
   max-width: 90%;
   overflow-x: auto;
+
+  /* Positioned, so the cells' visually hidden (absolutely positioned) labels
+     scroll with the graph rather than widening the page */
+  position: relative;
   background-color: ${({ theme }) => theme.colors.background};
 `;
 
@@ -29,19 +34,19 @@ const GraphLayout = styled.div`
 const DayLabelsSide = styled.div`
   display: flex;
   flex-direction: column;
-  height: calc(7 * (15px + 2px) - 2px);
+  height: calc(7 * (${CELL}px + ${GAP}px) - ${GAP}px);
   margin-right: 8px;
   padding-top: 2px;
   padding-bottom: 2px;
 `;
 
 const DayLabel = styled.div`
-  height: 15px;
-  line-height: 15px;
+  height: ${CELL}px;
+  line-height: ${CELL}px;
   flex-grow: 1;
   text-align: right;
   min-width: 30px;
-  margin-bottom: 2px;
+  margin-bottom: ${GAP}px;
   font-family: monospace;
 
   &:last-child {
@@ -54,40 +59,36 @@ const GridAndHoursContainer = styled.div`
   flex-direction: column;
 `;
 
-const HourLabelsTop = styled.div`
+const HourLabels = styled.div`
   display: flex;
   margin-bottom: 4px;
   padding-right: 2px;
-  width: calc(24 * (15px + 2px) - 2px);
+  width: calc(24 * (${CELL}px + ${GAP}px) - ${GAP}px);
 `;
 
 const HourLabel = styled.div<{ $isVisible: boolean }>`
-  max-width: 15px;
+  max-width: ${CELL}px;
   text-align: left;
   padding-right: 1px;
   font-family: monospace;
-  visibility: ${(props) => (props.$isVisible ? "visible" : "hidden")};
-  ${(props) =>
-    props.$isVisible &&
-    `
-    min-width: calc(15px + 2 * (15px + 2px));
-  `}
+  visibility: ${({ $isVisible }) => ($isVisible ? "visible" : "hidden")};
+  min-width: ${({ $isVisible }) =>
+    $isVisible ? `calc(${CELL}px + 2 * (${CELL}px + ${GAP}px))` : "0"};
 `;
 
 const GraphGrid = styled.div`
   display: grid;
-  grid-template-columns: repeat(24, 15px);
-  grid-template-rows: repeat(7, 15px);
+  grid-template-columns: repeat(24, ${CELL}px);
+  grid-template-rows: repeat(7, ${CELL}px);
   grid-auto-flow: row;
-  gap: 2px;
-  border-collapse: separate;
+  gap: ${GAP}px;
 `;
 
-const GraphCell = styled.div<{ $bgColorVar: string; theme: Theme }>`
-  width: 15px;
-  height: 15px;
+const GraphCell = styled.div<{ $color: string }>`
+  width: ${CELL}px;
+  height: ${CELL}px;
   border-radius: 2px;
-  background-color: ${(props) => props.$bgColorVar};
+  background-color: ${({ $color }) => $color};
   box-sizing: border-box;
   cursor: default;
 
@@ -116,7 +117,7 @@ const TotalCount = styled.div`
   text-align: right;
 `;
 
-const TimezoneOffsetMessage = styled.div<{ theme: Theme }>`
+const TimezoneOffsetMessage = styled.div`
   text-align: right;
   font-size: 11px;
   color: ${({ theme }) => theme.colors.text};
@@ -124,29 +125,47 @@ const TimezoneOffsetMessage = styled.div<{ theme: Theme }>`
   width: 100%;
 `;
 
-const LegendColor = styled.div<{ $colorVar: string; theme: Theme }>`
+const LegendColor = styled.div<{ $color: string }>`
   width: 12px;
   height: 12px;
   border-radius: 2px;
   margin: 0 1px;
-  background-color: ${(props) => props.$colorVar};
+  background-color: ${({ $color }) => $color};
   border: 1px solid ${({ theme }) => theme.colors.text};
 `;
 
-const VisuallyHidden = styled.span`
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  white-space: nowrap;
-  border-width: 0;
-`;
+type Slot = { total: number; byType: Map<string, number> };
 
+const DAY_INDICES = [0, 1, 2, 3, 4, 5, 6];
+const HOURS = Array.from({ length: 24 }, (_, i) => i);
+
+// Localised day names, indexed by day of week. 2023-01-01 was a Sunday.
+function dayNames(language: string, weekday: "short" | "long") {
+  const formatter = new Intl.DateTimeFormat(language, {
+    weekday,
+    timeZone: "UTC",
+  });
+  return DAY_INDICES.map((day) =>
+    formatter.format(new Date(Date.UTC(2023, 0, 1 + day))),
+  );
+}
+
+// "UTC+9:30"
+function formatUtcOffset(hours: number) {
+  const sign = hours < 0 ? "-" : "+";
+  const whole = Math.floor(Math.abs(hours));
+  const minutes = Math.round((Math.abs(hours) - whole) * 60);
+  const suffix = minutes > 0 ? `:${String(minutes).padStart(2, "0")}` : "";
+  return `UTC${sign}${whole}${suffix}`;
+}
+
+// A day-of-week by hour heatmap of activity, in the style of a contribution
+// graph. Activity comes in UTC buckets and is shifted into the viewer's
+// timezone by timezoneOffset hours. The buckets are whole hours, so a
+// half-hour timezone is shifted by the nearest whole hour (and says so).
 const ContributionGraph = ({
   data,
-  showCount,
+  showCount = false,
   title,
   timezoneOffset = 0,
 }: {
@@ -155,168 +174,148 @@ const ContributionGraph = ({
   title?: string;
   timezoneOffset?: number;
 }) => {
+  const { t, i18n } = useTranslation();
   const theme = useTheme();
-  const colorVars = theme.colors.contributionsGraph;
+  const palette = theme.colors.contributionsGraph;
+  const hourShift = Math.round(timezoneOffset);
 
-  const contributionData = useMemo(() => {
-    const counts: Record<
-      number,
-      Record<number, { total: number; [type: string]: number }>
-    > = {};
-    for (let i = 0; i < 7; i++) {
-      // 0=Sun, 1=Mon, ..., 6=Sat
-      counts[i] = {};
-      for (let j = 0; j < 24; j++) {
-        counts[i][j] = { total: 0 };
+  const { slots, maxTotal, total } = useMemo(() => {
+    const slotsAcc = new Map<string, Slot>();
+    let maxTotalAcc = 0;
+    let totalAcc = 0;
+    for (const item of data) {
+      // Shift into the viewer's day, wrapping across the week
+      const shifted = item.hour + hourShift;
+      const hour = ((shifted % 24) + 24) % 24;
+      const dayOfWeek =
+        (((item.dayOfWeek + Math.floor(shifted / 24)) % 7) + 7) % 7;
+      const key = `${dayOfWeek}-${hour}`;
+      let slot = slotsAcc.get(key);
+      if (!slot) {
+        slot = { total: 0, byType: new Map() };
+        slotsAcc.set(key, slot);
       }
+      slot.total += item.count;
+      slot.byType.set(
+        item.type,
+        (slot.byType.get(item.type) ?? 0) + item.count,
+      );
+      totalAcc += item.count;
+      maxTotalAcc = Math.max(maxTotalAcc, slot.total);
     }
+    return { slots: slotsAcc, maxTotal: maxTotalAcc, total: totalAcc };
+  }, [data, hourShift]);
 
-    let maxTotalCount = 0;
-    let totalContributions = 0;
-
-    if (!Array.isArray(data)) {
-      return { counts: {}, maxTotalCount: 0, totalContributions: 0 };
+  const colorFor = (count: number) => {
+    if (count === 0 || maxTotal === 0) {
+      return palette[0];
     }
-
-    data.forEach((item) => {
-      let adjustedHour = item.hour + timezoneOffset;
-      let adjustedDayOfWeek = item.dayOfWeek;
-      if (adjustedHour >= 24) {
-        adjustedDayOfWeek =
-          (adjustedDayOfWeek + Math.floor(adjustedHour / 24)) % 7;
-        adjustedHour %= 24;
-      } else if (adjustedHour < 0) {
-        // Ensure modulo works correctly for negative numbers
-        adjustedDayOfWeek =
-          (adjustedDayOfWeek + Math.floor(adjustedHour / 24) + 7) % 7;
-        adjustedHour = ((adjustedHour % 24) + 24) % 24;
-      }
-      if (!counts[adjustedDayOfWeek]) counts[adjustedDayOfWeek] = {};
-      if (!counts[adjustedDayOfWeek][adjustedHour])
-        counts[adjustedDayOfWeek][adjustedHour] = { total: 0 };
-
-      const slotData = counts[adjustedDayOfWeek][adjustedHour]!;
-      const count = item.count || 0; // Ensure count is a number
-      const type = item.type || "Unknown"; // Ensure type is a string
-
-      slotData.total += count;
-      slotData[type] = (slotData[type] ?? 0) + count;
-
-      totalContributions += count;
-
-      if (slotData.total > maxTotalCount) {
-        maxTotalCount = slotData.total;
-      }
-    });
-
-    return { counts, maxTotalCount, totalContributions };
-  }, [data, timezoneOffset]);
-
-  const getColorVar = (totalCount: number, maxTotalCount: number) => {
-    if (totalCount === 0) return colorVars[0];
-    if (maxTotalCount === 0) return colorVars[1];
-    const intensityRatio = totalCount / maxTotalCount;
-    if (intensityRatio <= 0) return colorVars[0];
-    if (intensityRatio <= 0.25) return colorVars[1];
-    if (intensityRatio <= 0.5) return colorVars[2];
-    if (intensityRatio <= 0.75) return colorVars[3];
-    return colorVars[4];
+    const ratio = count / maxTotal;
+    if (ratio <= 0.25) return palette[1];
+    if (ratio <= 0.5) return palette[2];
+    if (ratio <= 0.75) return palette[3];
+    return palette[4];
   };
 
-  const getTooltipText = (dayIndex: number, hour: number, slotData: any) => {
-    const dayName = [
-      "Sunday",
-      "Monday",
-      "Tuesday",
-      "Wednesday",
-      "Thursday",
-      "Friday",
-      "Saturday",
-    ][dayIndex];
-    const timeSuffix = `on ${dayName}s at ${hour}:00 - ${hour}:59`;
+  const shortDays = dayNames(i18n.language, "short");
+  const longDays = dayNames(i18n.language, "long");
 
-    if (!slotData || slotData.total === 0) {
-      return `No activity ${timeSuffix}`;
+  const tooltipFor = (dayIndex: number, hour: number, slot?: Slot) => {
+    const when = {
+      day: longDays[dayIndex],
+      from: `${hour}:00`,
+      to: `${hour}:59`,
+    };
+    if (!slot || slot.total === 0) {
+      return t(
+        "history.graph.noActivity",
+        "{{day}} {{from}} - {{to}}: no activity",
+        when,
+      );
     }
-
-    const typeBreakdown = Object.entries(slotData)
-      .filter(([key, value]) => key !== "total" && (value as number) > 0) // Only include types with count > 0
-      .map(([key, value]) => `${key}: ${value}`)
+    const breakdown = [...slot.byType]
+      .filter(([, count]) => count > 0)
+      .map(([type, count]) => `${type}: ${count}`)
       .join(", ");
-    const total = slotData.total || 0;
-
-    return `Total: ${total} activit${total === 1 ? "y" : "ies"} (${typeBreakdown}) ${timeSuffix}`;
+    return t(
+      "history.graph.activitySummary",
+      "{{day}} {{from}} - {{to}}: {{count}} activities ({{breakdown}})",
+      { ...when, count: slot.total, breakdown },
+    );
   };
-
-  const daysOfWeek = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-  const dayIndices = [0, 1, 2, 3, 4, 5, 6];
-  const hours = Array.from({ length: 24 }, (_, i) => i);
 
   return (
     <StyledContainer>
       {title && <strong>{title}</strong>}
       <GraphLayout>
         <DayLabelsSide>
-          {daysOfWeek.map((day) => (
-            <DayLabel key={`dl-${day}`}>{day}</DayLabel>
+          {shortDays.map((day) => (
+            <DayLabel key={day}>{day}</DayLabel>
           ))}
         </DayLabelsSide>
 
         <GridAndHoursContainer>
           <GraphGrid>
-            {dayIndices.map((dayIndex) =>
-              hours.map((hour) => {
-                const slotData = contributionData.counts[dayIndex]?.[hour];
-                const totalCount = slotData?.total ?? 0;
-
-                const colorVar = getColorVar(
-                  totalCount,
-                  contributionData.maxTotalCount,
-                );
-
-                const titleText = getTooltipText(dayIndex, hour, slotData);
-
+            {DAY_INDICES.map((dayIndex) =>
+              HOURS.map((hour) => {
+                const slot = slots.get(`${dayIndex}-${hour}`);
+                const label = tooltipFor(dayIndex, hour, slot);
                 return (
                   <GraphCell
                     key={`${dayIndex}-${hour}`}
-                    $bgColorVar={colorVar}
-                    title={titleText}
-                    aria-label={titleText}
+                    $color={colorFor(slot?.total ?? 0)}
+                    title={label}
                   >
-                    <VisuallyHidden>{titleText}</VisuallyHidden>
+                    <span className="visually-hidden">{label}</span>
                   </GraphCell>
                 );
               }),
             )}
           </GraphGrid>
-          <HourLabelsTop>
-            {hours.map((hour) => {
+          <HourLabels>
+            {HOURS.map((hour) => {
               const isVisible = hour % 3 === 0;
               return (
-                <HourLabel key={`hl-${hour}`} $isVisible={isVisible}>
+                <HourLabel key={hour} $isVisible={isVisible}>
                   {isVisible ? hour.toString().padStart(2, "0") : ""}
                 </HourLabel>
               );
             })}
-          </HourLabelsTop>
+          </HourLabels>
           <LegendAndCountRow>
             <GraphLegend>
-              <span>Less</span>
-              {colorVars.map((colorVar: string) => (
-                <LegendColor key={colorVar} $colorVar={colorVar} />
+              <span>{t("history.graph.less", "Less")}</span>
+              {palette.map((color) => (
+                <LegendColor key={color} $color={color} />
               ))}
-              <span>More</span>
+              <span>{t("history.graph.more", "More")}</span>
             </GraphLegend>
             {showCount && (
               <TotalCount>
-                Total activities: {contributionData.totalContributions}
+                {t("history.graph.total", "Total activities: {{count}}", {
+                  count: total,
+                })}
               </TotalCount>
             )}
           </LegendAndCountRow>
-          {(timezoneOffset ?? 0) !== 0 && (
+          {timezoneOffset !== 0 && (
             <TimezoneOffsetMessage>
-              Your activity has been offset by your browser&apos;s{" "}
-              <strong>current</strong> timezone.
+              <Trans
+                i18nKey="history.graph.timezoneNote"
+                t={t}
+                defaults="Your activity has been shifted into your browser's <strong>current</strong> timezone ({{zone}})."
+                values={{ zone: formatUtcOffset(timezoneOffset) }}
+                components={{ strong: <strong /> }}
+              />
+              {hourShift !== timezoneOffset && (
+                <>
+                  {" "}
+                  {t(
+                    "history.graph.timezoneRounded",
+                    "The buckets are hourly, so the shift is rounded to the nearest hour.",
+                  )}
+                </>
+              )}
             </TimezoneOffsetMessage>
           )}
         </GridAndHoursContainer>

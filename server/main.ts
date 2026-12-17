@@ -21,12 +21,18 @@ import "../imports/server/migrations/all";
 // Set up multi-process load balancer
 import "../imports/server/loadBalance";
 
+// Register hooks which methods may call
+import "../imports/server/register-hooks";
+
 // Import methods and publications
 import "../imports/server/methods/index";
 import "../imports/server/publications/index";
 
 // Background daemons
 import "../imports/server/daemons/index";
+
+// Job queue
+import "../imports/server/jobs/index";
 
 // Other stuff in the server folder
 import "../imports/server/accounts";
@@ -40,10 +46,12 @@ import "../imports/server/site-manifest";
 import "../imports/server/server-render";
 import "../imports/server/setup";
 import "../imports/server/subscribers";
-import "../imports/server/users";
+import "../imports/server/tagSynonyms";
 import "../imports/server/userStatuses";
+import "../imports/server/users";
 import "../imports/server/mediasoup";
 import "../imports/server/mediasoup-api";
+import "../imports/server/i18n";
 
 // Imports are necessary to make sure the modules are in the bundle
 import ModelsFacade from "../imports/lib/models/facade";

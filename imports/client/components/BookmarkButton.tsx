@@ -1,8 +1,10 @@
 import { faBookmark as faBookmarkRegular } from "@fortawesome/free-regular-svg-icons/faBookmark";
 import { faBookmark as faBookmarkSolid } from "@fortawesome/free-solid-svg-icons/faBookmark";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import React, { useCallback, useState } from "react";
+import type React from "react";
+import { useCallback, useState } from "react";
 import Button from "react-bootstrap/Button";
+import { useTranslation } from "react-i18next";
 import { useTheme } from "styled-components";
 import bookmarkPuzzle from "../../methods/bookmarkPuzzle";
 
@@ -11,6 +13,7 @@ interface BookmarkButtonProps<As extends React.ElementType = React.ElementType>
   puzzleId: string;
   bookmarked: boolean;
   as?: As;
+  ref?: React.Ref<HTMLElement>;
 }
 
 type BookmarkButtonType = <As extends React.ElementType = typeof Button>(
@@ -19,11 +22,17 @@ type BookmarkButtonType = <As extends React.ElementType = typeof Button>(
   context?: any,
 ) => React.ReactNode;
 
-const BookmarkButton: BookmarkButtonType = React.forwardRef<
-  HTMLElement,
-  BookmarkButtonProps
->(({ puzzleId, bookmarked, as: Component = Button, ...props }, ref) => {
-  const bookmarkText = bookmarked ? "Unbookmark puzzle" : "Bookmark puzzle";
+const BookmarkButton: BookmarkButtonType = ({
+  puzzleId,
+  bookmarked,
+  ref,
+  as: Component = Button,
+  ...props
+}) => {
+  const { t } = useTranslation();
+  const bookmarkText = bookmarked
+    ? t("puzzle.unbookmark", "Unbookmark puzzle")
+    : t("puzzle.bookmark", "Bookmark puzzle");
 
   const [animateBookmark, setAnimateBookmark] = useState(false);
   const onAnimationEnd = useCallback(() => {
@@ -47,7 +56,7 @@ const BookmarkButton: BookmarkButtonType = React.forwardRef<
     >
       <FontAwesomeIcon
         icon={bookmarked ? faBookmarkSolid : faBookmarkRegular}
-        color={bookmarked ? theme.colors.warning : theme.colors.text}
+        color={bookmarked ? theme.colors.bookmarkedIcon : theme.colors.text}
         beat={animateBookmark}
         onAnimationEnd={onAnimationEnd}
         style={{
@@ -57,6 +66,6 @@ const BookmarkButton: BookmarkButtonType = React.forwardRef<
       />
     </Component>
   );
-});
+};
 
 export default BookmarkButton;

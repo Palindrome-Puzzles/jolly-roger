@@ -1,9 +1,10 @@
 import { Accounts } from "meteor/accounts-base";
 import { Meteor } from "meteor/meteor";
-import type { FormEvent } from "react";
+import type { SubmitEvent } from "react";
 import { useCallback, useState } from "react";
 import Button from "react-bootstrap/Button";
-import { Link, useLocation } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { Link, useLocation } from "react-router";
 import { styled } from "styled-components";
 import {
   AccountFormFrame,
@@ -20,9 +21,7 @@ const StyledModeSwitchLink = styled.div`
 const ForgotPasswordForm = () => {
   const location = useLocation();
   const { state } = location;
-  const [submitState, setSubmitState] = useState<AccountFormSubmitState>(
-    AccountFormSubmitState.IDLE,
-  );
+  const [submitState, setSubmitState] = useState(AccountFormSubmitState.IDLE);
   const [errorMessage, setErrorMessage] = useState<string | undefined>(
     undefined,
   );
@@ -38,10 +37,10 @@ const ForgotPasswordForm = () => {
   });
   const submitDisabled = disabled || email.length === 0;
   const onSubmitForm = useCallback(
-    (e: FormEvent<HTMLFormElement>) => {
+    (e: SubmitEvent<HTMLFormElement>) => {
       e.preventDefault();
       setSubmitState(AccountFormSubmitState.SUBMITTING);
-      void Accounts.forgotPassword({ email }, (error?: Error) => {
+      Accounts.forgotPassword({ email }, (error?: Error) => {
         if (error) {
           setSubmitState(AccountFormSubmitState.FAILED);
           setErrorMessage(
@@ -55,9 +54,12 @@ const ForgotPasswordForm = () => {
     },
     [email],
   );
+
+  const { t } = useTranslation();
+
   return (
     <AccountFormFrame
-      title="Reset your password"
+      title={t("auth.resetPassword", "Reset your password")}
       state={submitState}
       onSubmitForm={onSubmitForm}
       errorMessage={errorMessage}
@@ -71,14 +73,14 @@ const ForgotPasswordForm = () => {
           variant={submitDisabled ? "secondary" : "primary"}
           disabled={submitDisabled}
         >
-          Email Reset Link
+          {t("auth.emailResetLink", "Email Reset Link")}
         </Button>
       </div>
       <StyledModeSwitchLink>
         <p>
-          If you know your password,{" "}
+          {t("auth.ifYouKnowYourPassword", "If you know your password,")}{" "}
           <Link to="/login" state={{ email }}>
-            sign in
+            {t("auth.signInHere", "sign in")}
           </Link>
           .
         </p>

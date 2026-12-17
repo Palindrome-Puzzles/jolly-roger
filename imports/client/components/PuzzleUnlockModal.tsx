@@ -1,96 +1,179 @@
-import { useEffect, useState } from "react";
-import Button from "react-bootstrap/Button";
-import Form from "react-bootstrap/Form";
-import Modal from "react-bootstrap/Modal";
+import { useTracker } from "meteor/react-meteor-data";
+import type React from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
+import Alert from "react-bootstrap/Alert";
+import type { FormControlProps } from "react-bootstrap/FormControl";
+import FormControl from "react-bootstrap/FormControl";
+import FormGroup from "react-bootstrap/FormGroup";
+import FormLabel from "react-bootstrap/FormLabel";
+import FormText from "react-bootstrap/FormText";
 import Table from "react-bootstrap/Table";
-import type { PuzzleFeedbackType } from "../../lib/models/PuzzleFeedbacks";
+import { useTranslation } from "react-i18next";
+import type { PuzzleInterestType } from "../../lib/models/PuzzleInterests";
 import type { PuzzleType } from "../../lib/models/Puzzles";
 import unlockPuzzle from "../../methods/unlockPuzzle";
+import useSubscribeDisplayNames from "../hooks/useSubscribeDisplayNames";
+import indexedDisplayNames from "../indexedDisplayNames";
+import type { ModalFormHandle } from "./ModalForm";
+import ModalForm from "./ModalForm";
 
+export type PuzzleUnlockModalHandle = {
+  show: () => void;
+};
+
+// Operators unlock a locked puzzle from here, optionally giving it its URL at
+// the same time, with the interested members listed to help decide.
 const PuzzleUnlockModal = ({
-  show,
-  onHide,
   puzzle,
-  feedbacks,
-  displayNames,
+  interests,
+  showOnMount,
+  ref,
 }: {
-  show: boolean;
-  onHide: () => void;
   puzzle: PuzzleType;
-  feedbacks: PuzzleFeedbackType[];
-  displayNames: Map<string, string>;
+  interests: PuzzleInterestType[];
+  showOnMount?: boolean;
+  ref: React.Ref<PuzzleUnlockModalHandle>;
 }) => {
-  const [url, setUrl] = useState(puzzle.url || "");
+  const { t } = useTranslation();
+  const idPrefix = useId();
+  const formRef = useRef<ModalFormHandle>(null);
+  const [url, setUrl] = useState(puzzle.url ?? "");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | undefined>(undefined);
+
+  // Reopening starts from the puzzle's current URL again. show() reads it
+  // through a ref so that it stays the same function: otherwise showOnMount
+  // would reopen the modal whenever the URL changes.
+  const puzzleUrl = useRef(puzzle.url);
+  useEffect(() => {
+    puzzleUrl.current = puzzle.url;
+  }, [puzzle.url]);
+
+  const show = useCallback(() => {
+    setUrl(puzzleUrl.current ?? "");
+    setError(undefined);
+    formRef.current?.show();
+  }, []);
+  useImperativeHandle(ref, () => ({ show }), [show]);
 
   useEffect(() => {
-    if (show) {
-      setUrl(puzzle.url || "");
+    if (showOnMount) {
+      show();
     }
-  }, [show, puzzle.url]);
+  }, [showOnMount, show]);
 
-  const onUnlock = () => {
-    unlockPuzzle.call({ puzzleId: puzzle._id, url }, (err) => {
-      if (!err) {
-        onHide();
-      } else {
-        alert(err.message);
-      }
-    });
-  };
+  const displayNamesLoading = useSubscribeDisplayNames(puzzle.hunt);
+  const loading = displayNamesLoading();
+  const displayNames = useTracker(
+    () => (loading ? new Map<string, string>() : indexedDisplayNames()),
+    [loading],
+  );
+
+  const onUrlChange: NonNullable<FormControlProps["onChange"]> = useCallback(
+    (event) => {
+      setUrl(event.currentTarget.value);
+    },
+    [],
+  );
+
+  const onSubmit = useCallback(
+    (callback: () => void) => {
+      setSubmitting(true);
+      setError(undefined);
+      const trimmedUrl = url.trim();
+      unlockPuzzle.call(
+        {
+          puzzleId: puzzle._id,
+          url: trimmedUrl === "" ? undefined : trimmedUrl,
+        },
+        (err) => {
+          setSubmitting(false);
+          if (err) {
+            setError(err.message);
+          } else {
+            callback();
+          }
+        },
+      );
+    },
+    [puzzle._id, url],
+  );
 
   return (
-    <Modal show={show} onHide={onHide} size="lg">
-      <Modal.Header closeButton>
-        <Modal.Title>Unlock Puzzle: {puzzle.title}</Modal.Title>
-      </Modal.Header>
-      <Modal.Body>
-        <Form.Group className="mb-4">
-          <Form.Label>Puzzle URL (optional)</Form.Label>
-          <Form.Control
-            type="text"
-            placeholder="https://..."
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-          />
-          <Form.Text className="text-muted">
-            You can provide or update the puzzle URL here when unlocking.
-          </Form.Text>
-        </Form.Group>
+    <ModalForm
+      ref={formRef}
+      title={t("puzzle.unlock.modalTitle", "Unlock puzzle: {{title}}", {
+        title: puzzle.title,
+        // The title lands in a text node, so escaping would only show
+        // entities; this goes once both i18n inits switch escapeValue off
+        interpolation: { escapeValue: false },
+      })}
+      size="lg"
+      submitLabel={t("puzzle.unlock.submit", "Unlock puzzle")}
+      submitStyle="danger"
+      submitting={submitting}
+      onSubmit={onSubmit}
+    >
+      <FormGroup className="mb-4" controlId={`${idPrefix}-url`}>
+        <FormLabel>
+          {t("puzzle.unlock.urlLabel", "Puzzle URL (optional)")}
+        </FormLabel>
+        <FormControl
+          type="text"
+          placeholder="https://..."
+          value={url}
+          disabled={submitting}
+          onChange={onUrlChange}
+        />
+        <FormText>
+          {t(
+            "puzzle.unlock.urlHelp",
+            "You can provide or update the puzzle URL here when unlocking.",
+          )}
+        </FormText>
+      </FormGroup>
 
-        <p>The following users have expressed interest:</p>
-        <Table striped bordered hover size="sm">
-          <thead>
-            <tr>
-              <th>User</th>
-              <th>Comment</th>
+      <p>
+        {t(
+          "puzzle.unlock.interestedMembers",
+          "These members have expressed interest:",
+        )}
+      </p>
+      <Table striped bordered hover size="sm">
+        <thead>
+          <tr>
+            <th>{t("puzzle.unlock.memberColumn", "Member")}</th>
+            <th>{t("puzzle.unlock.commentColumn", "Comment")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {interests.map((interest) => (
+            <tr key={interest._id}>
+              <td>
+                {displayNames.get(interest.createdBy) ??
+                  t("puzzle.unlock.unknownMember", "Unknown member")}
+              </td>
+              <td>{interest.comment}</td>
             </tr>
-          </thead>
-          <tbody>
-            {feedbacks.map((f) => (
-              <tr key={f._id}>
-                <td>{displayNames.get(f.createdBy) ?? f.createdBy}</td>
-                <td>{f.comment}</td>
-              </tr>
-            ))}
-            {feedbacks.length === 0 && (
-              <tr>
-                <td colSpan={3} className="text-center text-muted">
-                  No interest expressed yet
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </Table>
-      </Modal.Body>
-      <Modal.Footer>
-        <Button variant="secondary" onClick={onHide}>
-          Cancel
-        </Button>
-        <Button variant="danger" onClick={onUnlock}>
-          Unlock Puzzle
-        </Button>
-      </Modal.Footer>
-    </Modal>
+          ))}
+          {interests.length === 0 && (
+            <tr>
+              <td colSpan={2} className="text-center text-muted">
+                {t("puzzle.unlock.noInterest", "No interest expressed yet")}
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </Table>
+      {error && <Alert variant="danger">{error}</Alert>}
+    </ModalForm>
   );
 };
 

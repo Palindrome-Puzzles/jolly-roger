@@ -2,8 +2,8 @@ import Bugsnag from "@bugsnag/js";
 import { createLogger } from "winston";
 import Transport from "winston-transport";
 
-class BugsnagTransport extends Transport {
-  public declare levels: Record<string, number>;
+export class BugsnagTransport extends Transport {
+  declare public levels: Record<string, number>;
 
   public log(
     {
@@ -19,12 +19,10 @@ class BugsnagTransport extends Transport {
       error?: unknown;
       [key: string]: any;
     },
-    next: () => void = () => {
-      /* noop */
-    },
+    next: () => void,
   ) {
-    if (!Bugsnag.isStarted()) return;
-    if (!error || !(error instanceof Error)) return;
+    if (!Bugsnag.isStarted()) return next();
+    if (!error || !(error instanceof Error)) return next();
 
     Bugsnag.notify(
       error,
@@ -41,13 +39,16 @@ class BugsnagTransport extends Transport {
 
         event.addMetadata("extra", rest);
       },
-      next,
+      // Not next itself: a report that fails to send comes back as an error,
+      // which would fail the log write and take the logger down with it
+      () => next(),
     );
   }
 }
 
 const logger = createLogger({
   level: "verbose",
+  // oxlint-disable-next-line typescript/no-unsafe-class-instance-assignment -- rule false positive
   transports: [new BugsnagTransport({ level: "warn" })],
 });
 

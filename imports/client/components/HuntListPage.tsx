@@ -1,5 +1,7 @@
 import { Meteor } from "meteor/meteor";
 import { useTracker } from "meteor/react-meteor-data";
+import { faBomb } from "@fortawesome/free-solid-svg-icons/faBomb";
+import { faBroom } from "@fortawesome/free-solid-svg-icons/faBroom";
 import { faEdit } from "@fortawesome/free-solid-svg-icons/faEdit";
 import { faMinus } from "@fortawesome/free-solid-svg-icons/faMinus";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
@@ -15,35 +17,115 @@ import Button from "react-bootstrap/Button";
 import ButtonGroup from "react-bootstrap/ButtonGroup";
 import Modal from "react-bootstrap/Modal";
 import { createPortal } from "react-dom";
-import { LinkContainer } from "react-router-bootstrap";
-import { Link } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
+import Flags from "../../Flags";
 import type { HuntType } from "../../lib/models/Hunts";
 import Hunts from "../../lib/models/Hunts";
 import {
   userMayCreateHunt,
+  userMayPurgeHunt,
   userMayUpdateHunt,
 } from "../../lib/permission_stubs";
 import huntsAll from "../../lib/publications/huntsAll";
 import createFixtureHunt from "../../methods/createFixtureHunt";
 import destroyHunt from "../../methods/destroyHunt";
+import purgeHuntDocumentCache from "../../methods/purgeHuntDocumentCache";
 import useTypedSubscribe from "../hooks/useTypedSubscribe";
+import HuntPurgeModal from "./HuntPurgeModal";
 import type { ModalFormHandle } from "./ModalForm";
 import ModalForm from "./ModalForm";
+
+type DocumentCachePurgeModalHandle = {
+  show: () => void;
+};
+
+const DocumentCachePurgeModal = ({
+  ref,
+  hunt,
+}: {
+  ref: React.Ref<DocumentCachePurgeModalHandle>;
+  hunt: HuntType;
+}) => {
+  const huntId = hunt._id;
+  const formRef = useRef<ModalFormHandle>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | undefined>(undefined);
+
+  const show = useCallback(() => {
+    setError(undefined);
+    formRef.current?.show();
+  }, []);
+  useImperativeHandle(ref, () => ({ show }), [show]);
+
+  const onSubmit = useCallback(
+    (callback: () => void) => {
+      setSubmitting(true);
+      setError(undefined);
+      purgeHuntDocumentCache.call({ huntId }, (err) => {
+        setSubmitting(false);
+        if (err) {
+          setError(err.message);
+        } else {
+          callback();
+        }
+      });
+    },
+    [huntId],
+  );
+
+  const { t } = useTranslation();
+  return (
+    <ModalForm
+      ref={formRef}
+      title={t(
+        "huntList.purgeDocumentCache.confirm.title",
+        "Purge document cache",
+      )}
+      submitLabel={t("huntList.purgeDocumentCache.confirm.submit", "Purge")}
+      submitStyle="danger"
+      submitting={submitting}
+      onSubmit={onSubmit}
+    >
+      {t(
+        "huntList.purgeDocumentCache.confirm.text",
+        'Delete the cached Google documents for "{{huntName}}"? Documents already attached to puzzles are not affected. The cache refills itself while puzzles are being added or solved, so this is mostly useful once a hunt is over.',
+        {
+          huntName: hunt.name,
+          // Rendered as a text node, so i18next's HTML escaping would only
+          // show entities for a name with & or quotes. This goes once both
+          // i18n inits switch escapeValue off.
+          interpolation: { escapeValue: false },
+        },
+      )}
+      {error && (
+        <Alert variant="danger" className="mt-3">
+          {error}
+        </Alert>
+      )}
+    </ModalForm>
+  );
+};
 
 const Hunt = React.memo(({ hunt }: { hunt: HuntType }) => {
   const huntId = hunt._id;
 
-  const { canUpdate, canDestroy } = useTracker(() => {
+  const { canUpdate, canDestroy, canPurge } = useTracker(() => {
     return {
       canUpdate: userMayUpdateHunt(Meteor.user(), hunt),
 
       // Because we delete by setting the deleted flag, you only need
       // update to "remove" something
       canDestroy: userMayUpdateHunt(Meteor.user(), hunt),
+      canPurge: userMayPurgeHunt(Meteor.user(), hunt),
     };
   }, [hunt]);
+  const googleDisabled = useTracker(() => Flags.active("disable.google"), []);
 
   const deleteModalRef = useRef<ModalFormHandle>(null);
+  const purgeModalRef = useRef<ModalFormHandle>(null);
+  const purgeDocumentCacheModalRef =
+    useRef<DocumentCachePurgeModalHandle>(null);
 
   const onDelete = useCallback(
     (callback: () => void) => {
@@ -58,34 +140,71 @@ const Hunt = React.memo(({ hunt }: { hunt: HuntType }) => {
     }
   }, []);
 
+  const showPurgeModal = useCallback(() => {
+    if (purgeModalRef.current) {
+      purgeModalRef.current.show();
+    }
+  }, []);
+
+  const showPurgeDocumentCacheModal = useCallback(() => {
+    if (purgeDocumentCacheModalRef.current) {
+      purgeDocumentCacheModalRef.current.show();
+    }
+  }, []);
+
+  const { t } = useTranslation();
   return (
     <li>
+      <DocumentCachePurgeModal ref={purgeDocumentCacheModalRef} hunt={hunt} />
       <ModalForm
         ref={deleteModalRef}
-        title="Delete Hunt"
-        submitLabel="Delete"
+        title={t("huntList.delete.confirm.title", "Delete Hunt")}
+        submitLabel={t("huntList.delete.confirm.submit", "Delete")}
         submitStyle="danger"
         onSubmit={onDelete}
       >
-        Are you sure you want to delete &quot;
-        {hunt.name}
-        &quot;? This will additionally delete all puzzles and associated state.
+        {t(
+          "huntList.delete.confirm.text",
+          'Are you sure you want to delete "{{huntName}}"? This will additionally delete all puzzles and associated state.',
+          { huntName: hunt.name },
+        )}
       </ModalForm>
+      <HuntPurgeModal ref={purgeModalRef} hunt={hunt} />
       <ButtonGroup size="sm">
         {canUpdate ? (
-          <LinkContainer to={`/hunts/${huntId}/edit`}>
-            <Button as="a" variant="outline-secondary" title="Edit hunt...">
-              <FontAwesomeIcon fixedWidth icon={faEdit} />
-            </Button>
-          </LinkContainer>
+          <Link
+            to={`/hunts/${huntId}/edit`}
+            className="btn btn-outline-secondary"
+            title={`${t("huntList.edit.title", "Edit hunt")}...`}
+          >
+            <FontAwesomeIcon icon={faEdit} />
+          </Link>
+        ) : undefined}
+        {canPurge && !googleDisabled ? (
+          <Button
+            onClick={showPurgeDocumentCacheModal}
+            variant="outline-danger"
+            title={`${t("huntList.purgeDocumentCache.title", "Purge document cache")}...`}
+          >
+            <FontAwesomeIcon icon={faBroom} />
+          </Button>
+        ) : undefined}
+        {canPurge ? (
+          <Button
+            onClick={showPurgeModal}
+            variant="danger"
+            title={`${t("huntList.purge.title", "Purge hunt contents")}...`}
+          >
+            <FontAwesomeIcon icon={faBomb} />
+          </Button>
         ) : undefined}
         {canDestroy ? (
           <Button
             onClick={showDeleteModal}
             variant="danger"
-            title="Delete hunt..."
+            title={`${t("huntList.delete.title", "Delete hunt")}...`}
           >
-            <FontAwesomeIcon fixedWidth icon={faMinus} />
+            <FontAwesomeIcon icon={faMinus} />
           </Button>
         ) : undefined}
       </ButtonGroup>{" "}
@@ -98,66 +217,68 @@ type CreateFixtureModalFormHandle = {
   show: () => void;
 };
 
-const CreateFixtureModal = React.forwardRef<CreateFixtureModalFormHandle>(
-  (_props, forwardedRef) => {
-    const [visible, setVisible] = useState(true);
-    const show = useCallback(() => setVisible(true), []);
-    const hide = useCallback(() => setVisible(false), []);
-    useImperativeHandle(forwardedRef, () => ({ show }), [show]);
+const CreateFixtureModal = ({
+  ref,
+}: {
+  ref: React.Ref<CreateFixtureModalFormHandle>;
+}) => {
+  const [visible, setVisible] = useState(true);
+  const show = useCallback(() => setVisible(true), []);
+  const hide = useCallback(() => setVisible(false), []);
+  useImperativeHandle(ref, () => ({ show }), [show]);
 
-    const [disabled, setDisabled] = useState(false);
-    const [error, setError] = useState<Error>();
-    const clearError = useCallback(() => setError(undefined), []);
+  const [disabled, setDisabled] = useState(false);
+  const [error, setError] = useState<Error>();
+  const clearError = useCallback(() => setError(undefined), []);
 
-    const createFixture = useCallback(() => {
-      createFixtureHunt.call((e) => {
-        setDisabled(false);
-        if (e) {
-          setError(e);
-        } else {
-          hide();
-        }
-      });
-      setDisabled(true);
-    }, [hide]);
+  const createFixture = useCallback(() => {
+    createFixtureHunt.call((e) => {
+      setDisabled(false);
+      if (e) {
+        setError(e);
+      } else {
+        hide();
+      }
+    });
+    setDisabled(true);
+  }, [hide]);
 
-    const modal = (
-      <Modal show={visible} onHide={hide}>
-        <Modal.Header closeButton>
-          <Modal.Title>Create sample hunt</Modal.Title>
-        </Modal.Header>
-        <Modal.Body>
-          <p>
-            If you just want to see what Jolly Roger looks like in action, this
-            will create a sample hunt, using data from the 2018 MIT Mystery Hunt
-            (&quot;Operation: Head Hunters&quot;).
-          </p>
-          <p>
-            It shows the hunt partially solved (and therefore includes
-            spoilers). However, this provides an opportunity to demonstrate how
-            Jolly Roger can handle complex structures and various puzzle states.
-          </p>
+  const modal = (
+    <Modal show={visible} onHide={hide}>
+      <Modal.Header closeButton>
+        <Modal.Title>Create sample hunt</Modal.Title>
+      </Modal.Header>
+      <Modal.Body>
+        <p>
+          If you just want to see what Jolly Roger looks like in action, this
+          will create a sample hunt, using data from the 2018 MIT Mystery Hunt
+          (&quot;Operation: Head Hunters&quot;).
+        </p>
+        <p>
+          It shows the hunt partially solved (and therefore includes spoilers).
+          However, this provides an opportunity to demonstrate how Jolly Roger
+          can handle complex structures and various puzzle states.
+        </p>
 
-          {error && (
-            <Alert variant="danger" dismissible onClose={clearError}>
-              {error.message}
-            </Alert>
-          )}
-        </Modal.Body>
-        <Modal.Footer>
-          <Button variant="secondary" onClick={hide} disabled={disabled}>
-            Cancel
-          </Button>
-          <Button variant="danger" onClick={createFixture} disabled={disabled}>
-            Create sample hunt
-          </Button>
-        </Modal.Footer>
-      </Modal>
-    );
+        {error && (
+          <Alert variant="danger" dismissible onClose={clearError}>
+            {error.message}
+          </Alert>
+        )}
+      </Modal.Body>
+      <Modal.Footer>
+        <Button variant="secondary" onClick={hide} disabled={disabled}>
+          Cancel
+        </Button>
+        <Button variant="danger" onClick={createFixture} disabled={disabled}>
+          Create sample hunt
+        </Button>
+      </Modal.Footer>
+    </Modal>
+  );
 
-    return createPortal(modal, document.body);
-  },
-);
+  return createPortal(modal, document.body);
+};
 
 const HuntListPage = () => {
   const huntsLoading = useTypedSubscribe(huntsAll);
@@ -169,7 +290,7 @@ const HuntListPage = () => {
   const { canAdd, myHunts } = useTracker(() => {
     return {
       canAdd: userMayCreateHunt(Meteor.user()),
-      myHunts: new Set(Meteor.user()?.hunts ?? []),
+      myHunts: new Set(Meteor.user()?.hunts),
     };
   }, []);
 
@@ -188,9 +309,10 @@ const HuntListPage = () => {
     [renderCreateFixtureModal],
   );
 
+  const { t } = useTranslation();
   const body: ReactNode[] = [];
   if (loading) {
-    body.push(<div key="loading">Loading...</div>);
+    body.push(<div key="loading">{t("common.loading", "Loading")}...</div>);
   } else {
     const joinedHunts: React.JSX.Element[] = [];
     const archivedHunts: React.JSX.Element[] = [];
@@ -208,38 +330,51 @@ const HuntListPage = () => {
       }
     });
 
-    body.push(<h2 key="myhuntsheader">Hunts you are a member of:</h2>);
+    body.push(
+      <h2 key="myhuntsheader">
+        {t("huntList.yourHunts", "Hunts you are a member of")}:
+      </h2>,
+    );
     if (joinedHunts.length > 0) {
       body.push(<ul key="myhunts">{joinedHunts}</ul>);
     } else {
       body.push(
         <div key="nomyhunts">
-          You&apos;re not a member of any hunts yet. Consider joining one, or
-          asking an operator to invite you.
+          {t(
+            "huntList.notInAnyHunt",
+            "You're not a member of any hunts yet. Consider joining one, or asking an admin to invite you.",
+          )}
         </div>,
       );
     }
     if (archivedHunts.length > 0) {
       body.push(
-        <details>
-          <summary>
-            <span key="myarchivedhuntsheader">Archived hunts:</span>
-          </summary>
+        <details key="archivedhunts">
+          <summary>{t("huntList.archivedHunts", "Archived hunts")}:</summary>
           <p>
-            These hunts have been marked as archived, but you can still interact
-            with them as normal.
+            {t(
+              "huntList.archivedHelp",
+              "These hunts have been archived, but you can still use them as normal.",
+            )}
           </p>
-          <ul key="archivedhunts">{archivedHunts}</ul>
+          <ul>{archivedHunts}</ul>
         </details>,
       );
     }
-    body.push(<h2 key="otherhuntsheader">Other hunts:</h2>);
+    body.push(
+      <h2 key="otherhuntsheader">
+        {t("huntList.otherHunts", "Other hunts")}:
+      </h2>,
+    );
     if (otherHunts.length > 0) {
       body.push(<ul key="otherhunts">{otherHunts}</ul>);
     } else {
       body.push(
         <div key="nootherhunts">
-          There are no other hunts you haven&apos;t joined.
+          {t(
+            "huntList.noOtherHunts",
+            "There are no other hunts you haven't joined.",
+          )}
         </div>,
       );
     }
@@ -247,14 +382,12 @@ const HuntListPage = () => {
 
   return (
     <div>
-      <h1>Hunts</h1>
+      <h1>{t("huntList.title", "Hunts")}</h1>
       {canAdd && (
         <>
-          <LinkContainer to="/hunts/new">
-            <Button as="a" variant="success" size="sm">
-              New hunt...
-            </Button>
-          </LinkContainer>
+          <Link to="/hunts/new" className="btn btn-success btn-sm">
+            {t("huntList.newHunt", "New hunt")}...
+          </Link>
           {!loading && hunts.length === 0 && (
             <>
               {" "}

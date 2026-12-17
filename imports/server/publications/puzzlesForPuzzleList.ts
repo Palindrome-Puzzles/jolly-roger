@@ -1,4 +1,4 @@
-import { check, Match } from "meteor/check";
+import isAdmin from "../../lib/isAdmin";
 import Bookmarks from "../../lib/models/Bookmarks";
 import MeteorUsers from "../../lib/models/MeteorUsers";
 import Puzzles from "../../lib/models/Puzzles";
@@ -7,14 +7,6 @@ import puzzlesForPuzzleList from "../../lib/publications/puzzlesForPuzzleList";
 import definePublication from "./definePublication";
 
 definePublication(puzzlesForPuzzleList, {
-  validate(arg) {
-    check(arg, {
-      huntId: String,
-      includeDeleted: Match.Optional(Boolean),
-    });
-    return arg;
-  },
-
   async run({ huntId, includeDeleted = false }) {
     if (!this.userId) {
       return [];
@@ -25,8 +17,10 @@ definePublication(puzzlesForPuzzleList, {
       return [];
     }
 
+    // Deleted puzzles go to global admins only, whatever the client asks for
+    const withDeleted = includeDeleted && isAdmin(user);
     return [
-      Puzzles[includeDeleted ? "findAllowingDeleted" : "find"]({
+      Puzzles[withDeleted ? "findAllowingDeleted" : "find"]({
         hunt: huntId,
       }),
       Tags.find({ hunt: huntId }),

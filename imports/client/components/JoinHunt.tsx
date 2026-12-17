@@ -1,13 +1,13 @@
 import { Accounts } from "meteor/accounts-base";
 import { Meteor } from "meteor/meteor";
 import { useTracker } from "meteor/react-meteor-data";
-import type { FormEvent } from "react";
+import type { SubmitEvent } from "react";
 import { useCallback, useEffect, useState } from "react";
 import Button from "react-bootstrap/Button";
 import Col from "react-bootstrap/Col";
 import Form from "react-bootstrap/Form";
 import Row from "react-bootstrap/Row";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router";
 import type { LoginOptions } from "../../lib/loginOptions";
 import Hunts from "../../lib/models/Hunts";
 import InvitationCodes from "../../lib/models/InvitationCodes";
@@ -59,19 +59,17 @@ const JoinHunt = () => {
   const ownHunts = user?.hunts ?? [];
   const isAlreadyInHunt = hunt && ownHunts.includes(hunt._id);
 
-  const [submitState, setSubmitState] = useState<AccountFormSubmitState>(
-    AccountFormSubmitState.IDLE,
-  );
+  const [submitState, setSubmitState] = useState(AccountFormSubmitState.IDLE);
   const [errorMessage, setErrorMessage] = useState<string | undefined>(
     undefined,
   );
-  const [successMessage, setSuccessMessage] = useState<string>("");
+  const [successMessage, setSuccessMessage] = useState("");
   const [infoMessage, setInfoMessage] = useState<string | undefined>(undefined);
 
   const navigate = useNavigate();
 
   const onAcceptInvitation = useCallback(
-    (e: FormEvent<HTMLFormElement>) => {
+    (e: SubmitEvent<HTMLFormElement>) => {
       e.preventDefault();
       if (submitState !== AccountFormSubmitState.SUBMITTING) {
         setSubmitState(AccountFormSubmitState.SUBMITTING);
@@ -83,7 +81,7 @@ const JoinHunt = () => {
               setErrorMessage(err.reason ?? "Unknown error");
               setSubmitState(AccountFormSubmitState.FAILED);
             } else {
-              navigate(`/hunts/${acceptedHuntId}`);
+              void navigate(`/hunts/${acceptedHuntId}`);
             }
           },
         );
@@ -96,6 +94,7 @@ const JoinHunt = () => {
     LoginOptionsResult | undefined
   >(undefined);
 
+  // oxlint-disable-next-line typescript/prefer-nullish-coalescing -- both sides are boolean; || is intentional
   const loading = authLoading || huntLoading;
 
   const onGoogleLoginCompleted = useCallback(
@@ -153,7 +152,7 @@ const JoinHunt = () => {
     disabled: submitting,
   });
   const fetchLoginOptions = useCallback(
-    (e: FormEvent<HTMLFormElement>) => {
+    (e: SubmitEvent<HTMLFormElement>) => {
       e.preventDefault();
       if (submitState !== AccountFormSubmitState.SUBMITTING) {
         setSubmitState(AccountFormSubmitState.SUBMITTING);
@@ -198,7 +197,7 @@ const JoinHunt = () => {
                     setInfoMessage(
                       `Account ${trimmedEmail} needs its password reset.  Requesting password reset...`,
                     );
-                    void Accounts.forgotPassword(
+                    Accounts.forgotPassword(
                       { email: trimmedEmail },
                       (innerError?: Error) => {
                         setInfoMessage(undefined);
@@ -243,7 +242,7 @@ const JoinHunt = () => {
   );
 
   const attemptLogin = useCallback(
-    (e: FormEvent<HTMLFormElement>) => {
+    (e: SubmitEvent<HTMLFormElement>) => {
       e.preventDefault();
       setInfoMessage(undefined);
       setSubmitState(AccountFormSubmitState.SUBMITTING);
@@ -267,7 +266,7 @@ const JoinHunt = () => {
     // InvitationCode is for is already in our user's hunt list, just navigate
     // to the hunt page.
     if (loggedIn && isAlreadyInHunt) {
-      navigate(`/hunts/${huntId}`);
+      void navigate(`/hunts/${huntId}`);
     }
   }, [loggedIn, isAlreadyInHunt, navigate, huntId]);
 

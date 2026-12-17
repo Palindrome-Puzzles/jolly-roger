@@ -48,7 +48,6 @@ class BrowserConsole extends Transport {
     if (error) {
       args.push(error);
     }
-    // biome-ignore lint/suspicious/noConsole: migration from eslint
     console[selectedLevel](...args);
     next();
   }
@@ -60,4 +59,5 @@ logger.format = format.combine(
     return `${label ? `[${label}] ` : ""}${message}`;
   }),
 );
+// oxlint-disable-next-line typescript/no-unsafe-class-instance-assignment -- rule false positive
 logger.add(new BrowserConsole());

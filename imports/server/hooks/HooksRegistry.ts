@@ -118,10 +118,22 @@ class HooksRegistry {
     }
   }
 
-  async runTagAddedHooks(puzzleId: string, tagId: string, adderId: string) {
+  async runPuzzleTagAddedHooks(
+    puzzleId: string,
+    tagId: string,
+    addingUserId: string,
+  ) {
     for (const hook of this.registeredHooks) {
-      if (hook.onAddPuzzleTag) {
-        await hook.onAddPuzzleTag(puzzleId, tagId, adderId);
+      if (hook.onPuzzleTagAdded) {
+        try {
+          await hook.onPuzzleTagAdded(puzzleId, tagId, addingUserId);
+        } catch (error) {
+          Logger.error("Error while running hook", {
+            hook: "onPuzzleTagAdded",
+            hookSet: hook.name,
+            error,
+          });
+        }
       }
     }
   }

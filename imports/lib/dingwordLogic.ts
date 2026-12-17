@@ -1,17 +1,31 @@
 import type { Meteor } from "meteor/meteor";
 import type { ChatMessageType } from "./models/ChatMessages";
+import type { HuntType } from "./models/Hunts";
 import nodeIsMention from "./nodeIsMention";
 import nodeIsRoleMention from "./nodeIsRoleMention";
 import nodeIsText from "./nodeIsText";
-import { listAllRolesForHunt } from "./permission_stubs";
+import {
+  listAllRolesForHunt,
+  listAssignedRolesForHunt,
+} from "./permission_stubs";
 
 type NeededChatFields = "content" | "sender" | "hunt";
 type PartialChatMessageType = Pick<ChatMessageType, NeededChatFields>;
 
+// Stored in a user's suppressedDingwords[hunt][puzzle] list to mute every
+// dingword on that puzzle, not just one.
+export const SUPPRESS_ALL_DINGWORDS = "__ALL__";
+
+// Lowercases text and collapses runs of whitespace, so a dingword normalised
+// the same way can be found in it with a plain substring search.
+export function normalizeDingwordText(text: string): string {
+  return text.trim().toLowerCase().replaceAll(/\s+/g, " ");
+}
+
 export function normalizedForDingwordSearch(
   chatMessage: PartialChatMessageType,
 ): string {
-  return (
+  return normalizeDingwordText(
     chatMessage.content?.children
       .map((child) => {
         if (nodeIsText(child)) {
@@ -21,99 +35,183 @@ export function normalizedForDingwordSearch(
           return " ";
         }
       })
-      .join("")
-      .trim()
-      .toLowerCase() ?? ""
+      .join("") ?? "",
   );
 }
 
-export function normalizedMessageDingsUserByDingword(
-  normalizedMessage: string,
-  user: Meteor.User,
-): string[] {
-  return (user.dingwords ?? []).filter((dingword) => {
-    // Escape the dingword to handle special characters (like ? or *)
-    // if users enter them manually
-    const escapedDingword = dingword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-    const regex = user.dingwordsOpenMatch
-      ? new RegExp(`\\b${escapedDingword}`, "i")
-      : new RegExp(`\\b${escapedDingword}\\b`, "i");
-
-    return regex.test(normalizedMessage);
-  });
+// A tag name as text to search for dingwords in, with colons splitting words
+// the way spaces do.
+export function normalizedTagForDingwordSearch(name: string): string {
+  return normalizeDingwordText(name.replaceAll(":", " "));
 }
 
-export function normalizedMessageDingsUserByDingwordOnce(
+// A word character for the purpose of dingword boundaries: letters, digits
+// and underscore, in any script. Both are sticky so they test one position
+// of the message rather than scanning it.
+const WORD_CHAR_BEFORE = /(?<=[\p{L}\p{N}_])/uy;
+const WORD_CHAR_AT = /[\p{L}\p{N}_]/uy;
+
+function wordCharBefore(text: string, index: number): boolean {
+  WORD_CHAR_BEFORE.lastIndex = index;
+  return WORD_CHAR_BEFORE.test(text);
+}
+
+function wordCharAt(text: string, index: number): boolean {
+  WORD_CHAR_AT.lastIndex = index;
+  return WORD_CHAR_AT.test(text);
+}
+
+// Whether a normalised dingword appears in the normalised message. The
+// dingword must start at a word boundary; matching whole words (the default)
+// it must end at one too, while matching word starts (openMatch) it can be
+// the start of a longer word ("logic" dings on "logician").
+function dingwordAppears(
+  message: string,
+  dingword: string,
+  openMatch: boolean | undefined,
+): boolean {
+  for (
+    let start = message.indexOf(dingword);
+    start !== -1;
+    start = message.indexOf(dingword, start + 1)
+  ) {
+    if (
+      !wordCharBefore(message, start) &&
+      (openMatch || !wordCharAt(message, start + dingword.length))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const APOSTROPHES = /['\u2018\u2019]/g;
+
+// Normalises a speech transcript for dingword search, more loosely than
+// typed text: accents go ("Vigenere" for Vigenère) and apostrophes split
+// words, so "Priya's" still has "Priya" in it. A transcriber's spelling of
+// these is a guess, where someone typing chose theirs.
+export function foldDingwordText(text: string): string {
+  return normalizeDingwordText(
+    text
+      .normalize("NFD")
+      .replaceAll(/\p{M}/gu, "")
+      .replaceAll(APOSTROPHES, " "),
+  );
+}
+
+// The forms of a dingword to look for in text normalised one way or the
+// other. Folded, a dingword with an apostrophe is looked for both split
+// there and run together, since a transcriber writes "knights tour" as
+// often as "knight's tour".
+function dingwordForms(dingword: string, folded: boolean): string[] {
+  if (!folded) {
+    return [normalizeDingwordText(dingword)];
+  }
+  return [
+    ...new Set([
+      foldDingwordText(dingword),
+      foldDingwordText(dingword.replaceAll(APOSTROPHES, "")),
+    ]),
+  ];
+}
+
+// Transcribers split and join compounds as they please ("pig pen" for
+// pigpen, and the other way), so folded matching ignores the spaces in a
+// dingword and allows one between any two of its letters. Only for
+// dingwords long enough that this can't find them by chance.
+export const SPACING_MIN_LETTERS = 5;
+const REGEX_SYNTAX = /[\\^$.*+?()[\]{}|/]/g;
+
+function appearsAnySpacing(
+  message: string,
+  form: string,
+  openMatch: boolean | undefined,
+): boolean {
+  const letters = Array.from(form.replaceAll(" ", ""));
+  if (letters.length < SPACING_MIN_LETTERS) return false;
+  const body = letters
+    .map((c) => c.replaceAll(REGEX_SYNTAX, "\\$&"))
+    .join(" ?");
+  const end = openMatch ? "" : "(?![\\p{L}\\p{N}_])";
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${body}${end}`, "u").test(message);
+}
+
+// Returns the dingwords that appear in the message, so callers can tell the
+// user which word dinged them (and offer to mute it). With folded, the
+// message was normalised by foldDingwordText rather than
+// normalizeDingwordText.
+// With folded, a dingword's aliases (other spellings a transcriber writes
+// for it) count as the dingword too, and spaces inside a dingword don't
+// matter (appearsAnySpacing).
+export function dingwordsMatchingMessage(
   normalizedMessage: string,
   user: Pick<
     Meteor.User,
-    "dingwordsMatchOnce" | "suppressedDingwords" | "dingwordsOpenMatch"
+    "dingwords" | "dingwordsOpenMatch" | "dingwordAliases"
   >,
-  message: Pick<ChatMessageType, "hunt" | "puzzle">,
+  { folded = false }: { folded?: boolean } = {},
 ): string[] {
-  const potentialDingwords = user.dingwordsMatchOnce;
-  if (
-    !potentialDingwords ||
-    potentialDingwords.length === 0 ||
-    !normalizedMessage
-  ) {
-    return [];
-  }
-  const usedWordsForPuzzle =
-    user.dingwordsMatchedOnce?.[message.hunt]?.[message.puzzle] ?? [];
-
-  const availableDingwords = potentialDingwords.filter(
-    (dw) => !usedWordsForPuzzle.includes(dw),
+  return (user.dingwords ?? []).filter((dingword) =>
+    [dingword, ...(folded ? aliasesFor(user, dingword) : [])].some((spelling) =>
+      dingwordForms(spelling, folded).some(
+        (form) =>
+          form !== "" &&
+          (dingwordAppears(normalizedMessage, form, user.dingwordsOpenMatch) ||
+            (folded &&
+              appearsAnySpacing(
+                normalizedMessage,
+                form,
+                user.dingwordsOpenMatch,
+              ))),
+      ),
+    ),
   );
+}
 
-  if (availableDingwords.length === 0) {
-    return [];
-  }
-
-  const newlyMatchedWords: string[] = [];
-  for (const dingword of availableDingwords) {
-    if (user.dingwordsOpenMatch) {
-      if (normalizedMessage.match(new RegExp(`\\b${dingword}`, "i"))) {
-        newlyMatchedWords.push(dingword);
-      }
-    } else if (normalizedMessage.match(new RegExp(`\\b${dingword}\\b`, "i"))) {
-      newlyMatchedWords.push(dingword);
-    }
-  }
-
-  return newlyMatchedWords;
+// A dingword's aliases, as the user set them
+export function aliasesFor(
+  user: Pick<Meteor.User, "dingwordAliases">,
+  dingword: string,
+): string[] {
+  const key = normalizeDingwordText(dingword);
+  return (
+    user.dingwordAliases?.find((a) => normalizeDingwordText(a.dingword) === key)
+      ?.aliases ?? []
+  );
 }
 
 export function dingedByMentions(
   chatMessage: PartialChatMessageType,
-  user: Meteor.User,
+  user: Pick<Meteor.User, "_id">,
 ): boolean {
-  return (chatMessage.content?.children ?? []).some(
-    (child) => {
-      if (nodeIsMention(child)) {
-        return child.userId === user._id;
-      } else {
-        return false;
-      }
-    },
-  );
+  return (chatMessage.content?.children ?? []).some((child) => {
+    if (nodeIsMention(child)) {
+      return child.userId === user._id;
+    } else {
+      return false;
+    }
+  });
 }
 
 export function dingedByRoleMentions(
   chatMessage: PartialChatMessageType,
   user: Meteor.User,
+  // Pass the hunt document to honour its default roles. Without it only
+  // assigned roles count, on purpose: an @operator mention only notifies
+  // assigned operators (queryOperatorsForHunt).
+  hunt?: Pick<HuntType, "_id" | "defaultRoles">,
 ): boolean {
-  const roles = listAllRolesForHunt(user, { _id: chatMessage.hunt });
-  return (chatMessage.content?.children ?? []).some(
-    (child) => {
-      if (nodeIsRoleMention(child)) {
-        return roles.includes(child.roleId);
-      } else {
-        return false;
-      }
-    },
-  );
+  const roles = hunt
+    ? listAllRolesForHunt(user, hunt)
+    : listAssignedRolesForHunt(user, { _id: chatMessage.hunt });
+  return (chatMessage.content?.children ?? []).some((child) => {
+    if (nodeIsRoleMention(child)) {
+      return roles.includes(child.roleId);
+    } else {
+      return false;
+    }
+  });
 }
 
 export function messageDingsUser(
@@ -126,8 +224,10 @@ export function messageDingsUser(
   }
   const normalizedText = normalizedForDingwordSearch(chatMessage);
   const dingedByDingwords =
-    normalizedMessageDingsUserByDingword(normalizedText, user).length > 0;
-  const userDingedByMentions = dingedByMentions(chatMessage, user);
-  const userDingedByRoleMentions = dingedByRoleMentions(chatMessage, user);
-  return dingedByDingwords || userDingedByMentions || userDingedByRoleMentions;
+    dingwordsMatchingMessage(normalizedText, user).length > 0;
+  return (
+    dingedByDingwords ||
+    dingedByMentions(chatMessage, user) ||
+    dingedByRoleMentions(chatMessage, user)
+  );
 }

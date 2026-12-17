@@ -1,61 +1,70 @@
 import { check } from "meteor/check";
 import { Meteor } from "meteor/meteor";
 import Logger from "../../Logger";
-import Hunts, { EditableHuntType, HuntPattern } from "../../lib/models/Hunts";
+import { DEFAULT_HUNT_TAGS, parseInitialTags } from "../../lib/defaultHuntTags";
+import Hunts from "../../lib/models/Hunts";
 import MeteorUsers from "../../lib/models/MeteorUsers";
 import Settings from "../../lib/models/Settings";
 import { addUserToRole, checkAdmin } from "../../lib/permission_stubs";
-import createHunt, { CreateHuntPayloadSchema } from "../../methods/createHunt";
+import createHunt from "../../methods/createHunt";
 import addUsersToDiscordRole from "../addUsersToDiscordRole";
+import { addServiceAccountToHunts } from "../boardServiceAccount";
+import { replenishDocumentCache } from "../documentCache";
 import { ensureHuntFolder } from "../gdrive";
 import getOrCreateTagByName from "../getOrCreateTagByName";
 import defineMethod from "./defineMethod";
 
-const DEFAULT_TAGS = [
-  "is:meta",
-  "is:metameta",
-  "is:runaround",
-  "priority:high",
-  "priority:low",
-  "type:crossword",
-  "type:duck-konundrum",
-  "group:events",
-  "needs:extraction",
-  "needs:onsite",
-];
+// The tags a hunt starts with when the creator leaves the choice to the
+// server: the admin-configured list if there is one, else the built-in list.
+async function defaultTagNames(): Promise<string[]> {
+  const setting = await Settings.findOneAsync({ name: "server.settings" });
+  const configured = setting?.value.defaultHuntTags;
+  return configured === undefined
+    ? DEFAULT_HUNT_TAGS
+    : parseInitialTags(configured);
+}
 
 defineMethod(createHunt, {
-  validate(arg) {
-    check(arg, CreateHuntPayloadSchema);
-    return arg;
-  },
-
-  async run(arg) {
+  async run({ initialTags, ...hunt }) {
     check(this.userId, String);
     checkAdmin(await MeteorUsers.findOneAsync(this.userId));
 
-    Logger.info("Creating a new hunt", arg);
+    Logger.info("Creating a new hunt", { ...hunt, initialTags });
 
-    const { initialTags, ...huntData } = arg;
-
-    const huntId = await Hunts.insertAsync(huntData);
+    const huntId = await Hunts.insertAsync(hunt);
     await addUserToRole(this.userId, huntId, "operator");
-
-    for (const tag of DEFAULT_TAGS) {
-      await getOrCreateTagByName(this.userId, huntId, tag);
+    // The board service's account is in every hunt, so its feed of the
+    // hunt's puzzles works from the hunt's first board
+    const boardService = await Settings.findOneAsync({ name: "board.service" });
+    if (boardService) {
+      await addServiceAccountToHunts(boardService.value.serviceUserId, [
+        huntId,
+      ]);
     }
 
-    Meteor.defer(async () => {
-      // Sync discord roles
-      const userIds = (
-        await MeteorUsers.find({ hunts: huntId }).fetchAsync()
-      ).map((u) => u._id);
-      await addUsersToDiscordRole(userIds, huntId);
-      await ensureHuntFolder({ _id: huntId, name: arg.name });
+    const tags = initialTags ?? (await defaultTagNames());
+    for (const tag of tags) {
+      await getOrCreateTagByName(huntId, tag);
+    }
+
+    // A failure here (say, Google Drive not being configured) is logged
+    // rather than left as an unhandled rejection.
+    Meteor.defer(() => {
+      (async () => {
+        // Sync discord roles
+        const userIds = (
+          await MeteorUsers.find({ hunts: huntId }).fetchAsync()
+        ).map((u) => u._id);
+        await addUsersToDiscordRole(userIds, huntId);
+        await ensureHuntFolder({ _id: huntId, name: hunt.name });
+        // The sweep skips hunts without puzzles, so fill a new hunt's cache
+        // here, ready for its first puzzle.
+        await replenishDocumentCache(huntId);
+      })().catch((error) => {
+        Logger.warn("Unable to finish setting up hunt", { huntId, error });
+      });
     });
 
     return huntId;
   },
 });
-
-export default { DEFAULT_TAGS };

@@ -1,17 +1,16 @@
 import { promisify } from "node:util";
 import { Meteor } from "meteor/meteor";
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { assert } from "chai";
 import type React from "react";
-import { act } from "react";
-import type { Location, NavigateFunction } from "react-router-dom";
+import type { Location, NavigateFunction } from "react-router";
 import {
   MemoryRouter,
   Routes as ReactRouterRoutes,
   Route,
   useLocation,
   useNavigate,
-} from "react-router-dom";
+} from "react-router";
 import provisionFirstUser from "../../imports/methods/provisionFirstUser";
 import resetDatabase from "../lib/resetDatabase";
 import { stabilize, USER_EMAIL, USER_PASSWORD } from "./lib";
@@ -20,8 +19,8 @@ if (Meteor.isClient) {
   const Routes: typeof import("../../imports/client/components/Routes").default =
     require("../../imports/client/components/Routes").default;
 
-  const location: React.MutableRefObject<Location | null> = { current: null };
-  const navigate: React.MutableRefObject<NavigateFunction | null> = {
+  const location: React.RefObject<Location | null> = { current: null };
+  const navigate: React.RefObject<NavigateFunction | null> = {
     current: null,
   };
 
@@ -85,7 +84,7 @@ if (Meteor.isClient) {
 
         // Attempt to go to a specific authenticated page
         await act(async () => {
-          navigate.current!("/hunts");
+          await navigate.current!("/hunts");
           await stabilize();
         });
         assert.equal(
@@ -110,7 +109,7 @@ if (Meteor.isClient) {
         render(<TestApp />);
         await act(async () => {
           await stabilize();
-          navigate.current!("/login");
+          await navigate.current!("/login");
           await stabilize();
         });
         assert.equal(location.current?.pathname, "/hunts");
@@ -120,7 +119,7 @@ if (Meteor.isClient) {
         render(<TestApp />);
         await act(async () => {
           await stabilize();
-          navigate.current!("/hunts");
+          await navigate.current!("/hunts");
           await stabilize();
         });
         assert.equal(location.current?.pathname, "/hunts");

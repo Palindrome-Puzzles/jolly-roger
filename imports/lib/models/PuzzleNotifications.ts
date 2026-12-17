@@ -1,24 +1,28 @@
 import { z } from "zod";
-import { foreignKey, nonEmptyString } from "./customTypes";
-import type { ModelType } from "./Model";
-import SoftDeletedModel from "./SoftDeletedModel";
-import withCommon from "./withCommon";
+import { foreignKey, nonEmptyString } from "../typedModel/customTypes";
+import type { ModelType } from "../typedModel/Model";
+import SoftDeletedModel from "../typedModel/SoftDeletedModel";
+import withCommon from "../typedModel/withCommon";
 
-// A notification triggered by a chat message sent by a user.
+// A notification about a puzzle (rather than a chat message), such as a tag
+// being added that matches one of the user's dingwords.
 const PuzzleNotification = withCommon(
   z.object({
-    // The userId of the user for whom this notification targets.
+    // The user this notification is for.
     user: foreignKey,
     // The hunt in which the puzzle resides.
     hunt: foreignKey,
     // The puzzle that generated this notification.
     puzzle: foreignKey,
-    // The notification content.
+    // The notification text, rendered as the toast body.
     content: nonEmptyString,
-    // Whether this should be ephemeral
+    // Ephemeral notifications dismiss themselves after a few seconds.
     ephemeral: z.boolean().optional(),
-    className: nonEmptyString.optional(), // mainly here to not break the old data
+    // Bootstrap background variant for the toast (e.g. "secondary").
     background: nonEmptyString,
+    // For a tag that matched dingwords, which of the user's words it
+    // matched, so the toast can offer to mute them
+    dingwords: nonEmptyString.array().optional(),
   }),
 );
 
@@ -27,6 +31,7 @@ const PuzzleNotifications = new SoftDeletedModel(
   PuzzleNotification,
 );
 PuzzleNotifications.addIndex({ deleted: 1, user: 1 });
+PuzzleNotifications.addIndex({ hunt: 1 });
 export type PuzzleNotificationType = ModelType<typeof PuzzleNotifications>;
 
 export default PuzzleNotifications;

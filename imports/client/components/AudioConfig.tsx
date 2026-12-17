@@ -7,7 +7,11 @@ import type { FormControlProps } from "react-bootstrap/FormControl";
 import FormControl from "react-bootstrap/FormControl";
 import FormGroup from "react-bootstrap/FormGroup";
 import FormLabel from "react-bootstrap/FormLabel";
+import { useTranslation } from "react-i18next";
 import styled from "styled-components";
+import getAudioStream, {
+  PREFERRED_AUDIO_DEVICE_STORAGE_KEY,
+} from "../getAudioStream";
 import Spectrum from "./Spectrum";
 
 enum AudioConfigStatus {
@@ -16,8 +20,6 @@ enum AudioConfigStatus {
   STREAM_ERROR = "streamerror",
   STREAMING = "streaming",
 }
-
-export const PREFERRED_AUDIO_DEVICE_STORAGE_KEY = "preferredAudioDevice";
 
 const AudioSelfTest = styled.div`
   display: flex;
@@ -41,10 +43,10 @@ const Spectrogram = styled.div`
   height: 400px;
 `;
 
-const AudioConfig = () => {
-  const [status, setStatus] = useState<AudioConfigStatus>(
-    AudioConfigStatus.IDLE,
-  );
+// children go just below the input device, for settings about the
+// microphone
+const AudioConfig = ({ children }: { children?: React.ReactNode }) => {
+  const [status, setStatus] = useState(AudioConfigStatus.IDLE);
   const [preferredDeviceId, setPreferredDeviceId] = useState<
     string | undefined
   >(() => {
@@ -53,7 +55,7 @@ const AudioConfig = () => {
     );
   });
   const [knownDevices, setKnownDevices] = useState<MediaDeviceInfo[]>([]);
-  const [loopback, setLoopback] = useState<boolean>(false);
+  const [loopback, setLoopback] = useState(false);
   const [stream, setStream] = useState<MediaStream | undefined>(undefined);
   const [audioContext, setAudioContext] = useState<AudioContext | undefined>(
     undefined,
@@ -66,7 +68,16 @@ const AudioConfig = () => {
     void (async () => {
       if (navigator.mediaDevices) {
         const devices = await navigator.mediaDevices.enumerateDevices();
-        const inputs = devices.filter((dev) => dev.kind === "audioinput");
+        const inputs = devices.filter(
+          (dev) => dev.kind === "audioinput" && dev.label !== "",
+        );
+        // Sort "default" to the top if present (Chrome provides this
+        // pseudo-device but doesn't guarantee its position in the list).
+        inputs.sort((a, b) => {
+          if (a.deviceId === "default") return -1;
+          if (b.deviceId === "default") return 1;
+          return 0;
+        });
         setKnownDevices(inputs);
       }
     })();
@@ -104,37 +115,33 @@ const AudioConfig = () => {
   const onDefaultDeviceChange: NonNullable<FormControlProps["onChange"]> =
     useCallback((e) => {
       const newPreferredDeviceId = e.target.value;
-      // Save preferred input device id to local storage.
-      localStorage.setItem(
-        PREFERRED_AUDIO_DEVICE_STORAGE_KEY,
-        newPreferredDeviceId,
-      );
-      // Also update the UI.
-      setPreferredDeviceId(newPreferredDeviceId);
+      if (newPreferredDeviceId === "") {
+        // Clear the stored preference so we fall back to the system default.
+        localStorage.removeItem(PREFERRED_AUDIO_DEVICE_STORAGE_KEY);
+        setPreferredDeviceId(undefined);
+      } else {
+        // Save preferred input device id to local storage.
+        localStorage.setItem(
+          PREFERRED_AUDIO_DEVICE_STORAGE_KEY,
+          newPreferredDeviceId,
+        );
+        // Also update the UI.
+        setPreferredDeviceId(newPreferredDeviceId);
+      }
     }, []);
 
   const onStartButtonClicked = useCallback(
-    (_e: React.FormEvent) => {
+    (_e: React.MouseEvent<HTMLButtonElement>) => {
       void (async () => {
         if (navigator.mediaDevices) {
           setStatus(AudioConfigStatus.REQUESTING_STREAM);
           const freshPreferredAudioDeviceId =
             localStorage.getItem(PREFERRED_AUDIO_DEVICE_STORAGE_KEY) ??
             undefined;
-          const mediaStreamConstraints = {
-            audio: {
-              echoCancellation: { ideal: true },
-              autoGainControl: { ideal: true },
-              noiseSuppression: { ideal: true },
-              deviceId: freshPreferredAudioDeviceId,
-            },
-          };
 
-          let mediaStream: MediaStream | undefined;
+          let mediaStream: MediaStream;
           try {
-            mediaStream = await navigator.mediaDevices.getUserMedia(
-              mediaStreamConstraints,
-            );
+            mediaStream = await getAudioStream(freshPreferredAudioDeviceId);
           } catch (e) {
             setStatus(AudioConfigStatus.STREAM_ERROR);
             setError(`Couldn't get local microphone: ${(e as Error).message}`);
@@ -176,7 +183,7 @@ const AudioConfig = () => {
   );
 
   const onStopButtonClicked = useCallback(
-    (_e: React.FormEvent) => {
+    (_e: React.MouseEvent<HTMLButtonElement>) => {
       if (stream) {
         stream.getTracks().forEach((t) => t.stop());
       }
@@ -193,69 +200,116 @@ const AudioConfig = () => {
 
   const idPrefix = useId();
 
+  const { t } = useTranslation();
+
   return (
     <section>
-      <h2>Audio</h2>
+      <h2>{t("profile.audioConfig.audio", "Audio")}</h2>
 
       <FormGroup
         className="mb-3"
         controlId={`${idPrefix}-default-capture-device`}
       >
-        <FormLabel>Selected audio input device</FormLabel>
+        <FormLabel>
+          {t(
+            "profile.audioConfig.selectedInput",
+            "Selected audio input device",
+          )}
+        </FormLabel>
         <FormControl
           as="select"
           onChange={onDefaultDeviceChange}
-          value={preferredDeviceId}
+          value={
+            preferredDeviceId ??
+            (knownDevices.some((dev) => dev.deviceId === "default")
+              ? "default"
+              : "")
+          }
         >
+          {!knownDevices.some((dev) => dev.deviceId === "default") && (
+            <option value="">
+              {t("profile.audioConfig.systemDefault", "System default")}
+            </option>
+          )}
           {knownDevices.map((dev) => (
             <option value={dev.deviceId} key={dev.deviceId}>
               {dev.label}
             </option>
           ))}
+          {preferredDeviceId !== undefined &&
+            !knownDevices.some((dev) => dev.deviceId === preferredDeviceId) && (
+              <option value={preferredDeviceId}>
+                {t(
+                  "profile.audioConfig.previouslySelectedDevice",
+                  "Previously selected device (fallback to system default)",
+                )}
+              </option>
+            )}
         </FormControl>
       </FormGroup>
+      {children}
 
       {error ? <Alert variant="danger">{error}</Alert> : null}
-      <p>You can test your microphone levels here.</p>
+      <p>
+        {t(
+          "profile.audioConfig.testAudio.intro",
+          "You can test your microphone levels here.",
+        )}
+      </p>
 
       <p>
-        Click Start, then try speaking a few phrases, and typing for a bit to
-        see how loud your environment is. While we&apos;ve enabled automatic
-        gain control, some microphones are more sensitive than others. Some
-        rough guidance:
+        {t(
+          "profile.audioConfig.testAudio.instruction",
+          `Click Start, then try speaking a few phrases, and typing for a bit
+          to see how loud your environment is. While we've enabled automatic
+          gain control, some microphones are more sensitive than others. Some
+          rough guidance:`,
+        )}
       </p>
 
       <ul>
         <li>
-          When you aren&apos;t speaking, all bars should be below -70dBFS. If
-          they aren&apos;t, consider moving to a quieter location if available.
+          {t(
+            "profile.audioConfig.testAudio.guidance.tooNoisy",
+            `When you aren't speaking, all bars should be below -70dBFS. If
+            they aren't, consider moving to a quieter location if available.`,
+          )}
         </li>
         <li>
-          When you are speaking: bars on the left should peak over -60dBFS or
-          you&apos;ll probably be somewhat hard to hear, so you may need to
-          speak up.
+          {t(
+            "profile.audioConfig.testAudio.guidance.tooQuiet",
+            `When you are speaking: bars on the left should peak over -60dBFS
+            or you'll probably be somewhat hard to hear, so you may need to
+            speak up.`,
+          )}
         </li>
         <li>
-          If you get louder than -35dBFS or so, you will probably come across as
-          quite loud, and it might be polite to either speak in a softer tone or
-          reduce your microphone volume.
+          {t(
+            "profile.audioConfig.testAudio.guidance.tooLoud",
+            `If you get louder than -35dBFS or so, you will probably come
+            across as quite loud, and it might be polite to either speak in a
+            softer tone or reduce your microphone volume.`,
+          )}
         </li>
       </ul>
 
       {status !== AudioConfigStatus.STREAMING ? (
         <Button variant="secondary" onClick={onStartButtonClicked}>
-          Start
+          {t("profile.audioConfig.testAudio.start", "Start")}
         </Button>
       ) : (
         <Button variant="secondary" onClick={onStopButtonClicked}>
-          Stop
+          {t("profile.audioConfig.testAudio.stop", "Stop")}
         </Button>
       )}
 
       <p>
-        You can check this box to play your microphone output out through your
-        speakers, but if you&apos;re not wearing headphones, you&apos;ll likely
-        produce feedback. You have been warned!
+        {t(
+          "profile.audioConfig.testAudio.playBackHelp",
+          `You can check this box to play your microphone output out through
+          your speakers, but if you're not wearing headphones, you'll likely
+          produce feedback. You have been warned!`,
+        )}
       </p>
       <FormGroup
         className="mb-3"
@@ -263,7 +317,10 @@ const AudioConfig = () => {
       >
         <FormCheck
           type="checkbox"
-          label="Play captured audio"
+          label={t(
+            "profile.audioConfig.testAudio.playBack",
+            "Play captured audio",
+          )}
           checked={loopback}
           onChange={toggleLoopback}
         />

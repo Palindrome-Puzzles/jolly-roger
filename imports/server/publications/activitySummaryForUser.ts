@@ -1,244 +1,190 @@
-/* eslint-disable jolly-roger/no-disallowed-sync-methods */
-import { check, Match } from "meteor/check";
 import type { Meteor } from "meteor/meteor";
-import type { Mongo } from "meteor/mongo";
 import CallActivities from "../../lib/models/CallActivities";
 import ChatMessages from "../../lib/models/ChatMessages";
 import DocumentActivities from "../../lib/models/DocumentActivities";
-import Puzzles from "../../lib/models/Puzzles";
-import ActivitySummaryForUser from "../../lib/publications/ActivitySummaryForUser";
+import MeteorUsers from "../../lib/models/MeteorUsers";
+import activitySummaryForUser from "../../lib/publications/activitySummaryForUser";
+import {
+  ACTIVITY_HISTORY_SUMMARIES,
+  type ActivityHistorySummary,
+  type GraphedActivityKind,
+} from "../../lib/puzzleHistory";
 import definePublication from "./definePublication";
 
-const ACTIVITY_GRAPH_COLLECTION = "activityHistorySummaries";
-interface AggregatedActivityDataPoint {
-  _id: string; // Unique ID for the aggregate bucket (e.g., "huntId-DOW-H-Type")
-  huntId: string;
-  dayOfWeek: number; // 0 (Sun) - 6 (Sat)
-  hour: number; // 0 - 23
-  type: "Call" | "Chat" | "Document";
-  count: number; // Number of activities in this bucket
+type ActivityCursor = {
+  type: GraphedActivityKind;
+  observe: (callbacks: {
+    added: (id: string, fields: { hunt?: string; ts?: Date }) => void;
+    changed: (id: string, fields: { hunt?: string; ts?: Date }) => void;
+    removed: (id: string) => void;
+  }) => Promise<Meteor.LiveQueryHandle>;
+};
+
+function bucketFor(
+  hunt: string,
+  ts: Date,
+  type: GraphedActivityKind,
+): ActivityHistorySummary {
+  const dayOfWeek = ts.getUTCDay();
+  const hour = ts.getUTCHours();
+  return {
+    _id: `${hunt}-${dayOfWeek}-${hour}-${type}`,
+    huntId: hunt,
+    dayOfWeek,
+    hour,
+    type,
+    count: 0,
+  };
 }
 
-definePublication(ActivitySummaryForUser, {
-  validate(args) {
-    check(args, {
-      userId: String,
-      huntIds: Match.Maybe([String]),
-      excludeCallActivity: Match.Maybe(Boolean),
-      excludeChatMessages: Match.Maybe(Boolean),
-      excludeDocumentActivity: Match.Maybe(Boolean),
-    });
-    return args;
-  },
-
-  run({
-    userId,
-    huntIds = [],
-    excludeCallActivity = false,
-    excludeChatMessages = false,
-    excludeDocumentActivity = false,
-  }) {
-    if (!this.userId || this.userId !== userId) {
-      this.ready();
-      return;
+// Counts a user's chat messages, sheet edits and call activity by UTC day of
+// week and hour, for the contribution graph. Call rows count whether or not
+// the user was speaking: being on the call is the activity.
+definePublication(activitySummaryForUser, {
+  async run() {
+    const { userId } = this;
+    if (!userId) {
+      return [];
     }
-    if (
-      !excludeCallActivity === false &&
-      !excludeChatMessages === false &&
-      !excludeDocumentActivity === false
-    ) {
-      this.ready();
-      return;
-    }
-    const aggregatedCounts = new Map<string, number>();
-    const docToAggregateMap = new Map<string, string>();
 
-    let puzzleIdsInHunts: string[] | null = null;
-    if (huntIds && huntIds.length > 0) {
-      puzzleIdsInHunts = Puzzles.find(
-        { hunt: { $in: huntIds } },
-        { fields: { _id: 1 } },
-      ).map((p) => p._id);
-      if (puzzleIdsInHunts.length === 0) {
-        this.ready();
+    const hunts = (await MeteorUsers.findOneAsync(userId))?.hunts ?? [];
+    if (hunts.length === 0) {
+      return [];
+    }
+    const huntFilter = { $in: hunts };
+
+    const buckets = new Map<string, ActivityHistorySummary>();
+    const counts = new Map<string, number>();
+    // Where each source document currently counts, so a change or removal
+    // can take it back out
+    const bucketOf = new Map<string, string>();
+    // The observers deliver every existing document through `added` before
+    // they resolve. Publishing a change per document would send thousands of
+    // messages for a result of at most a few hundred buckets, so the counts
+    // are only published once the initial results are in.
+    let initialized = false;
+
+    const add = (docKey: string, bucket: ActivityHistorySummary) => {
+      const count = (counts.get(bucket._id) ?? 0) + 1;
+      counts.set(bucket._id, count);
+      bucketOf.set(docKey, bucket._id);
+      if (!initialized) {
+        buckets.set(bucket._id, bucket);
         return;
       }
-    }
-    const observerHandles: Meteor.LiveQueryHandle[] = [];
-
-    const handleDocumentAdded = (
-      doc: { _id: string; hunt?: string; [key: string]: any; createdAt: Date },
-      type: AggregatedActivityDataPoint["type"],
-      tsField: string,
-    ) => {
-      const timestamp = doc[tsField];
-      const huntId = doc.hunt;
-      if (!huntId || typeof huntId !== "string") {
-        return;
-      }
-      if (!(timestamp instanceof Date) || Number.isNaN(timestamp.getTime())) {
-        return;
-      }
-
-      const dayOfWeek = timestamp.getUTCDay();
-      const hour = timestamp.getUTCHours();
-      const aggregateKey = `${huntId}-${dayOfWeek}-${hour}-${type}`;
-      const originalPublishedId = `${type}-${doc._id}`;
-
-      const currentCount = aggregatedCounts.get(aggregateKey) ?? 0;
-      const newCount = currentCount + 1;
-      aggregatedCounts.set(aggregateKey, newCount);
-      docToAggregateMap.set(originalPublishedId, aggregateKey);
-
-      if (newCount === 1) {
-        this.added(ACTIVITY_GRAPH_COLLECTION, aggregateKey, {
-          _id: aggregateKey,
-          huntId,
-          dayOfWeek,
-          hour,
-          type,
-          count: 1,
+      if (count === 1) {
+        this.added(ACTIVITY_HISTORY_SUMMARIES, bucket._id, {
+          ...bucket,
+          count,
         });
       } else {
-        this.changed(ACTIVITY_GRAPH_COLLECTION, aggregateKey, {
-          count: newCount,
-        });
+        this.changed(ACTIVITY_HISTORY_SUMMARIES, bucket._id, { count });
       }
     };
 
-    const handleDocumentRemoved = (
-      oldDoc: { _id: string; [key: string]: any },
-      type: AggregatedActivityDataPoint["type"],
-    ) => {
-      const originalPublishedId = `${type}-${oldDoc._id}`;
-      const aggregateKey = docToAggregateMap.get(originalPublishedId);
-
-      if (aggregateKey) {
-        const currentCount = aggregatedCounts.get(aggregateKey) || 0;
-        const newCount = Math.max(0, currentCount - 1);
-
-        docToAggregateMap.delete(originalPublishedId);
-
-        if (newCount === 0) {
-          aggregatedCounts.delete(aggregateKey);
-          this.removed(ACTIVITY_GRAPH_COLLECTION, aggregateKey);
-        } else {
-          aggregatedCounts.set(aggregateKey, newCount);
-          this.changed(ACTIVITY_GRAPH_COLLECTION, aggregateKey, {
-            count: newCount,
-          });
+    const remove = (docKey: string) => {
+      const bucketId = bucketOf.get(docKey);
+      if (!bucketId) {
+        return;
+      }
+      bucketOf.delete(docKey);
+      const count = (counts.get(bucketId) ?? 1) - 1;
+      if (count <= 0) {
+        counts.delete(bucketId);
+        buckets.delete(bucketId);
+        if (initialized) {
+          this.removed(ACTIVITY_HISTORY_SUMMARIES, bucketId);
         }
       } else {
-        /* empty */
+        counts.set(bucketId, count);
+        if (initialized) {
+          this.changed(ACTIVITY_HISTORY_SUMMARIES, bucketId, { count });
+        }
       }
     };
 
-    // --- Observe Collections using observe() ---
+    const cursors: ActivityCursor[] = [
+      {
+        type: "call",
+        observe: (callbacks) =>
+          CallActivities.find(
+            { user: userId, hunt: huntFilter },
+            { projection: { hunt: 1, ts: 1 } },
+          ).observeChangesAsync(callbacks),
+      },
+      {
+        type: "chat",
+        observe: (callbacks) =>
+          ChatMessages.find(
+            { sender: userId, hunt: huntFilter },
+            { projection: { hunt: 1, timestamp: 1 } },
+          ).observeChangesAsync({
+            added: (id, fields) =>
+              callbacks.added(id, { hunt: fields.hunt, ts: fields.timestamp }),
+            changed: (id, fields) =>
+              callbacks.changed(id, {
+                hunt: fields.hunt,
+                ts: fields.timestamp,
+              }),
+            removed: callbacks.removed,
+          }),
+      },
+      {
+        type: "document",
+        observe: (callbacks) =>
+          DocumentActivities.find(
+            { user: userId, hunt: huntFilter },
+            { projection: { hunt: 1, ts: 1 } },
+          ).observeChangesAsync(callbacks),
+      },
+    ];
 
-    const collectionsToObserve = [];
-
-    const requiredFields = (tsField: string) => ({
-      [tsField]: 1,
-      hunt: 1,
-    });
-    if (!excludeCallActivity) {
-      const callQuery: Mongo.Selector<typeof CallActivities> = { user: userId };
-      if (puzzleIdsInHunts) callQuery.call = { $in: puzzleIdsInHunts };
-      collectionsToObserve.push({
-        collection: CallActivities,
-        query: callQuery,
-        type: "Call",
-        tsField: "ts",
-        fields: requiredFields("ts"),
-      });
-    }
-    if (!excludeChatMessages) {
-      const chatQuery: Mongo.Selector<typeof ChatMessages> = { sender: userId };
-      if (puzzleIdsInHunts) chatQuery.puzzle = { $in: puzzleIdsInHunts };
-      collectionsToObserve.push({
-        collection: ChatMessages,
-        query: chatQuery,
-        type: "Chat",
-        tsField: "createdAt",
-        fields: requiredFields("createdAt"),
-      });
-    }
-    if (!excludeDocumentActivity) {
-      const docQuery: Mongo.Selector<typeof DocumentActivities> = {
-        user: userId,
-      };
-      if (puzzleIdsInHunts) docQuery.puzzle = { $in: puzzleIdsInHunts };
-      collectionsToObserve.push({
-        collection: DocumentActivities,
-        query: docQuery,
-        type: "Document",
-        tsField: "ts",
-        fields: requiredFields("ts"),
-      });
-    }
-
-    collectionsToObserve.forEach(
-      ({ collection, query, type, tsField, fields }) => {
-        const handle = collection.find(query, { fields }).observe({
-          added: (document) => {
-            handleDocumentAdded(
-              { _id: document._id, ...document },
-              type,
-              tsField,
-            );
+    const handles = await Promise.all(
+      cursors.map(({ type, observe }) => {
+        // observeChanges only reports the fields that changed, so remember
+        // what we've seen of each document
+        const seen = new Map<string, { hunt?: string; ts?: Date }>();
+        const place = (id: string) => {
+          const docKey = `${type}:${id}`;
+          remove(docKey);
+          const doc = seen.get(id);
+          if (doc?.hunt && doc.ts) {
+            add(docKey, bucketFor(doc.hunt, doc.ts, type));
+          }
+        };
+        return observe({
+          added: (id, fields) => {
+            seen.set(id, fields);
+            place(id);
           },
-          changed: (newDocument, oldDocument) => {
-            const oldTimestamp = oldDocument[tsField];
-            const newTimestamp = newDocument[tsField];
-            const oldHuntId = oldDocument.hunt;
-            const newHuntId = newDocument.hunt;
-            let relevantChange = false;
-            if (oldTimestamp instanceof Date && newTimestamp instanceof Date) {
-              if (
-                oldTimestamp.getDay() !== newTimestamp.getDay() ||
-                oldTimestamp.getHours() !== newTimestamp.getHours()
-              ) {
-                relevantChange = true;
-              }
-            } else if (oldTimestamp !== newTimestamp) {
-              relevantChange = true;
-            }
-
-            if (oldHuntId !== newHuntId) {
-              // look this check is a bit paranoid, in case huntIds ever change
-              // (they shouldn't)
-              relevantChange = true;
-            }
-
-            if (relevantChange) {
-              handleDocumentRemoved(
-                { _id: oldDocument._id, ...oldDocument },
-                type,
-              );
-              handleDocumentAdded(
-                { _id: newDocument._id, ...newDocument },
-                type,
-                tsField,
-              );
-            }
+          changed: (id, fields) => {
+            seen.set(id, { ...seen.get(id), ...fields });
+            place(id);
           },
-          removed: (oldDocument) => {
-            handleDocumentRemoved(
-              { _id: oldDocument._id, ...oldDocument },
-              type,
-            );
+          removed: (id) => {
+            seen.delete(id);
+            remove(`${type}:${id}`);
           },
         });
-        observerHandles.push(handle);
-      },
+      }),
     );
 
-    this.ready();
-
     this.onStop(() => {
-      observerHandles.forEach((handle) => handle.stop());
-      aggregatedCounts.clear();
-      docToAggregateMap.clear();
+      handles.forEach((handle) => handle.stop());
+      buckets.clear();
+      counts.clear();
+      bucketOf.clear();
     });
+
+    initialized = true;
+    for (const [bucketId, bucket] of buckets) {
+      this.added(ACTIVITY_HISTORY_SUMMARIES, bucketId, {
+        ...bucket,
+        count: counts.get(bucketId) ?? 0,
+      });
+    }
+    buckets.clear();
+    this.ready();
+    return undefined;
   },
 });
