@@ -43,7 +43,9 @@ export default function generateTurnConfig(
   const nonce = Random.id();
   const username = `${validUntil}:${nonce}`;
 
-  const hmac = crypto.createHmac("sha256", turnSecret);
+  // SHA-1 is what the TURN REST API (and coturn's use-auth-secret) checks the
+  // credential against, so it can't change on our side alone
+  const hmac = crypto.createHmac("sha1", turnSecret);
   hmac.update(username);
   const credential = hmac.digest("base64");
 
